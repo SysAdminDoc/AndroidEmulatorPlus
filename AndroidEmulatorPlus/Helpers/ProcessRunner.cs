@@ -176,8 +176,9 @@ public static class ProcessRunner
             RedirectStandardInput = redirectInput,
             RedirectStandardOutput = redirectOutput,
             RedirectStandardError = redirectError,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8,
+            // .NET refuses to start a process that has an encoding for a stream it doesn't redirect.
+            StandardOutputEncoding = redirectOutput ? Encoding.UTF8 : null,
+            StandardErrorEncoding = redirectError ? Encoding.UTF8 : null,
             WorkingDirectory = workingDir ?? Environment.CurrentDirectory,
         };
         foreach (var arg in args) psi.ArgumentList.Add(arg);

@@ -19,6 +19,8 @@ All notable changes to this project will be documented here. Format follows [Kee
   this command for anything that failed.
 - Canceling a migration now stops it while it's still reading package details,
   instead of carrying on to the next app.
+- Launching an emulator or scrcpy works again. Builds made from `main` since
+  August 11 failed on every launch.
 
 ## [0.2.8] — 2026-08-11
 

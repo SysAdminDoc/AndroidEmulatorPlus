@@ -30,6 +30,14 @@ public sealed class ProcessRunnerTests
     }
 
     [Fact]
+    public async Task StartDetached_starts_the_process()
+    {
+        using var proc = ProcessRunner.StartDetached("cmd.exe", new[] { "/c", "exit", "7" });
+        await proc.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal(7, proc.ExitCode);
+    }
+
+    [Fact]
     public async Task RunWithStdin_starts_readers_before_writing()
     {
         var result = await ProcessRunner.RunWithStdinAsync(
