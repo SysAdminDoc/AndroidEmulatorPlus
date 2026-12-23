@@ -121,7 +121,7 @@ duplicate file-tree contract, debloat-preset merge, `allowBackup`
 parsing, known-hashes manifest schema, CA certificate hashing, Frida release
 asset selection and digest verification, ADB trust diagnostics, SDK package update parsing, HTTP Range download resume, safe ZIP extraction preflight, and
 remote migration/import staging cleanup failure paths. The current suite has
-243 tests.
+256 tests.
 
 ## Project planning
 
@@ -143,6 +143,18 @@ is represented by Git commits, tags, GitHub Releases, and this README.
 7. ⑦ Logcat    →  watch for app errors during/after migration
 8. ⑧ Console   →  spoof GPS / battery / network for testing
 ```
+
+## Retry one part of a migration from the command line
+
+When part of a migration fails, its receipt holds a command that copies just
+that part again. You can also write it yourself:
+
+```powershell
+AndroidEmulatorPlus.exe --headless --migrate --phone <serial> --emulator <serial> --package com.example.app --leg internal
+```
+
+`--leg` takes `apk`, `internal`, `external` or `obb`. The exit code is 0 when
+the copy worked, 1 when it failed and 2 when an option is missing.
 
 ## Supply-chain hardening
 

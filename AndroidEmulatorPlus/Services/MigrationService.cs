@@ -1,30 +1,66 @@
 using System.IO;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AndroidEmulatorPlus.Helpers;
 
 namespace AndroidEmulatorPlus.Services;
 
-public sealed record TransferResult(string Package, bool Success, long SizeBytes, string Detail);
+public enum BackupPolicyStatus
+{
+    Allowed,
+    Disabled,
+    Unknown,
+}
+
+public sealed record TransferResult(string Package, bool Success, long SizeBytes, string Detail, string? Sha256 = null);
+
+public sealed record MigrationPackageMetadata(
+    string Package,
+    string? VersionName,
+    long? VersionCode,
+    string? SignerSha256,
+    BackupPolicyStatus BackupPolicy,
+    string? Error);
 
 public sealed class MigrationLegReceipt
 {
     [JsonPropertyName("leg")] public string Leg { get; init; } = "";
     [JsonPropertyName("success")] public bool Success { get; init; }
+    [JsonPropertyName("status")] public string Status { get; init; } = "success";
     [JsonPropertyName("sizeBytes")] public long SizeBytes { get; init; }
     [JsonPropertyName("detail")] public string Detail { get; init; } = "";
+    [JsonPropertyName("sha256")] public string? Sha256 { get; init; }
+    [JsonPropertyName("error")] public string? Error { get; init; }
+    [JsonPropertyName("retryCommand")] public string? RetryCommand { get; init; }
 }
 
 public sealed class MigrationPackageReceipt
 {
     [JsonPropertyName("package")] public string Package { get; init; } = "";
+    [JsonPropertyName("versionName")] public string? VersionName { get; init; }
+    [JsonPropertyName("versionCode")] public long? VersionCode { get; init; }
+    [JsonPropertyName("signerSha256")] public string? SignerSha256 { get; init; }
+    [JsonPropertyName("backupPolicy")] public string BackupPolicy { get; init; } = "unknown";
+    [JsonPropertyName("metadataError")] public string? MetadataError { get; init; }
     [JsonPropertyName("success")] public bool Success { get; init; }
     [JsonPropertyName("legs")] public List<MigrationLegReceipt> Legs { get; init; } = [];
 }
 
+public sealed class MigrationValidationReceipt
+{
+    [JsonPropertyName("package")] public string Package { get; init; } = "";
+    [JsonPropertyName("installed")] public bool IsInstalled { get; init; }
+    [JsonPropertyName("dataSizeBytes")] public long DataSizeBytes { get; init; }
+    [JsonPropertyName("launched")] public bool LaunchedOk { get; init; }
+    [JsonPropertyName("logcatErrors")] public string LogcatErrors { get; init; } = "";
+}
+
 public sealed class MigrationReceipt
 {
+    [JsonPropertyName("schemaVersion")] public int SchemaVersion { get; init; } = 2;
+    [JsonPropertyName("receiptId")] public string ReceiptId { get; set; } = "";
     [JsonPropertyName("timestamp")] public string Timestamp { get; init; } = "";
     [JsonPropertyName("sourceSerial")] public string SourceSerial { get; init; } = "";
     [JsonPropertyName("targetSerial")] public string TargetSerial { get; init; } = "";
@@ -34,6 +70,9 @@ public sealed class MigrationReceipt
     [JsonPropertyName("successCount")] public int SuccessCount { get; init; }
     [JsonPropertyName("failCount")] public int FailCount { get; init; }
     [JsonPropertyName("cancelled")] public bool Cancelled { get; init; }
+    [JsonPropertyName("status")] public string Status { get; set; } = "completed";
+    [JsonPropertyName("validationTimestamp")] public string? ValidationTimestamp { get; set; }
+    [JsonPropertyName("validation")] public List<MigrationValidationReceipt> Validation { get; set; } = [];
 
     [JsonIgnore]
     public IReadOnlyList<string> FailedPackages =>
@@ -56,44 +95,109 @@ public sealed class MigrationService
     public bool ForceStopOnPhone { get; set; }
 
     /// <summary>
-    /// C-05: Probe `pm dump &lt;pkg&gt;` for the ALLOW_BACKUP flag. Apps that declare
-    /// <c>android:allowBackup="false"</c> in AndroidManifest will refuse the
-    /// restored data after migration; the Migrate flow defaults to skipping the
-    /// internal-data leg for them.
+    /// C-05: Probe <c>pm dump &lt;pkg&gt;</c> for the ALLOW_BACKUP flag. An unreadable
+    /// dump is deliberately <see cref="BackupPolicyStatus.Unknown"/> rather than
+    /// an implicit allow; Android and OEM backup behavior is not uniform enough to
+    /// treat a failed probe as permission.
     /// </summary>
-    public async Task<bool> AllowsBackupAsync(string serial, string pkg, CancellationToken ct = default)
+    public async Task<BackupPolicyStatus> GetBackupPolicyAsync(string serial, string pkg, CancellationToken ct = default)
     {
-        if (!AdbService.IsSafeAndroidPackageName(pkg)) return true;
+        if (!AdbService.IsSafeAndroidPackageName(pkg)) return BackupPolicyStatus.Unknown;
         try
         {
             var r = await _adb.ShellAsync(serial, $"pm dump {Q(pkg)}", ct);
-            if (!r.Success) return true; // assume yes when we can't tell
-            // pm dump output lines that name the flag look like:
-            //   flags=[ ALLOW_BACKUP ALLOW_CLEAR_USER_DATA HAS_CODE … ]
-            // When backup is disabled, ALLOW_BACKUP is simply omitted from the
-            // flags list. Look for the token to decide.
-            var hay = r.StdOut;
-            // The "flags" line is the most reliable; restrict the search to lines
-            // mentioning "flags=" to avoid matching unrelated docstrings.
-            foreach (var line in hay.Split('\n'))
-            {
-                if (line.Contains("flags=", StringComparison.OrdinalIgnoreCase)
-                    && line.Contains('[', StringComparison.Ordinal))
-                {
-                    return line.Contains("ALLOW_BACKUP", StringComparison.Ordinal);
-                }
-            }
-            // Newer AOSP printouts use 'flag.ALLOW_BACKUP=true|false' style; fall back.
-            var m = System.Text.RegularExpressions.Regex.Match(hay,
-                @"allowBackup\s*=\s*(true|false)",
-                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-            if (m.Success) return m.Groups[1].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
-            return true;
+            if (!r.Success) return BackupPolicyStatus.Unknown;
+            return ParseBackupPolicy(r.StdOut);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return true; // tolerate adb hiccups
+            return BackupPolicyStatus.Unknown;
         }
+    }
+
+    /// <summary>Compatibility helper for callers that only need a safe yes/no answer.</summary>
+    public async Task<bool> AllowsBackupAsync(string serial, string pkg, CancellationToken ct = default)
+        => await GetBackupPolicyAsync(serial, pkg, ct) == BackupPolicyStatus.Allowed;
+
+    /// <summary>Parses the stable flag forms emitted by AOSP and common OEM builds.</summary>
+    public static BackupPolicyStatus ParseBackupPolicy(string output)
+    {
+        foreach (var line in output.Split('\n'))
+        {
+            if (line.Contains("flags=", StringComparison.OrdinalIgnoreCase)
+                && line.Contains('[', StringComparison.Ordinal))
+            {
+                return line.Contains("ALLOW_BACKUP", StringComparison.Ordinal)
+                    ? BackupPolicyStatus.Allowed
+                    : BackupPolicyStatus.Disabled;
+            }
+        }
+
+        var m = System.Text.RegularExpressions.Regex.Match(output,
+            @"allowBackup\s*=\s*(true|false)",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (m.Success)
+            return m.Groups[1].Value.Equals("true", StringComparison.OrdinalIgnoreCase)
+                ? BackupPolicyStatus.Allowed
+                : BackupPolicyStatus.Disabled;
+
+        return BackupPolicyStatus.Unknown;
+    }
+
+    /// <summary>Collects source metadata once per migration package for the receipt.</summary>
+    public async Task<MigrationPackageMetadata> GetPackageMetadataAsync(
+        string serial,
+        string pkg,
+        CancellationToken ct = default)
+    {
+        if (!AdbService.IsSafeAndroidPackageName(pkg))
+            return new MigrationPackageMetadata(pkg, null, null, null, BackupPolicyStatus.Unknown, "invalid package name");
+
+        try
+        {
+            var r = await _adb.ShellAsync(serial, $"pm dump {Q(pkg)}", ct);
+            if (!r.Success)
+                return new MigrationPackageMetadata(pkg, null, null, null, BackupPolicyStatus.Unknown,
+                    r.Combined.Trim());
+
+            var output = r.StdOut;
+            var versionName = MatchGroup(output, @"versionName=([^\s]+)");
+            long? versionCode = long.TryParse(MatchGroup(output, @"versionCode=(\d+)"), out var code)
+                ? code
+                : null;
+            var signer = TryParseSignerSha256(output);
+            var policy = ParseBackupPolicy(output);
+            var missing = versionName is null && versionCode is null && signer is null;
+            return new MigrationPackageMetadata(pkg, versionName, versionCode, signer, policy,
+                missing ? "package metadata fields were not present in pm dump" : null);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new MigrationPackageMetadata(pkg, null, null, null, BackupPolicyStatus.Unknown, ex.Message);
+        }
+    }
+
+    private static string? MatchGroup(string input, string pattern)
+    {
+        var match = System.Text.RegularExpressions.Regex.Match(input, pattern,
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return match.Success ? match.Groups[1].Value : null;
+    }
+
+    private static string? TryParseSignerSha256(string output)
+    {
+        var digest = new System.Text.RegularExpressions.Regex(@"(?<![0-9a-f])([0-9a-f]{64})(?![0-9a-f])",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        foreach (var line in output.Split('\n'))
+        {
+            if (!line.Contains("sign", StringComparison.OrdinalIgnoreCase)
+                && !line.Contains("cert", StringComparison.OrdinalIgnoreCase)
+                && !line.Contains("sha256", StringComparison.OrdinalIgnoreCase))
+                continue;
+            var match = digest.Match(line);
+            if (match.Success) return match.Groups[1].Value.ToUpperInvariant();
+        }
+        return null;
     }
 
     // A-29: cache the phone's tar flavor per serial so we don't re-detect on every package.
@@ -134,11 +238,12 @@ public sealed class MigrationService
                 if (!pr.Success || !File.Exists(dst)) return new TransferResult(pkg, false, 0, "pull failed");
                 local.Add(dst);
             }
+            var sha256 = ComputeSha256(local);
             var inst = await _adb.InstallAsync(emuSerial, local, ct);
             var total = local.Sum(f => new FileInfo(f).Length);
             if (inst.StdOut.Contains("Success") || inst.Combined.Contains("Success"))
-                return new TransferResult(pkg, true, total, $"{local.Count} apk");
-            return new TransferResult(pkg, false, total, ParseFailReason(inst.Combined));
+                return new TransferResult(pkg, true, total, $"{local.Count} apk", sha256);
+            return new TransferResult(pkg, false, total, ParseFailReason(inst.Combined), sha256);
         }
         finally
         {
@@ -154,6 +259,7 @@ public sealed class MigrationService
         var tarOnEmu = $"/sdcard/{pkg}.tar";
         var local = Path.Combine(CacheRoot, $"{pkg}.tar");
         Directory.CreateDirectory(CacheRoot);
+        string? sha256 = null;
         try
         {
             // A-30: optionally force-stop on the phone before tarring so the DB isn't torn.
@@ -189,14 +295,15 @@ public sealed class MigrationService
             if (!pull.Success || !File.Exists(local)) return new TransferResult(pkg, false, size, "pull failed");
             if (!AppService.TryValidateDataTarForImport(local, pkg, out var tarDetail))
                 return new TransferResult(pkg, false, size, "unsafe tar: " + tarDetail);
+            sha256 = ComputeSha256(local);
             var push = await _adb.PushAsync(emuSerial, local, tarOnEmu, ct);
-            if (!push.Success) return new TransferResult(pkg, false, size, "push failed");
+            if (!push.Success) return new TransferResult(pkg, false, size, "push failed", sha256);
 
             // force-stop, get UID, untar, chown, restorecon
             await _adb.ShellAsync(emuSerial, $"am force-stop {Q(pkg)}", ct);
             var uidR = await _adb.RootShellAsync(emuSerial, $"stat -c %u {Q($"/data/data/{pkg}")}", ct);
             if (!int.TryParse(uidR.StdOut.Trim(), out var uid))
-                return new TransferResult(pkg, false, size, "no emu uid");
+                return new TransferResult(pkg, false, size, "no emu uid", sha256);
 
             var ex = await _adb.RootShellAsync(emuSerial,
                 $"cd /data/data && tar -xf {Q(tarOnEmu)} && chown -R {uid}:{uid} {Q($"/data/data/{pkg}")} && restorecon -R {Q($"/data/data/{pkg}")} && echo OK",
@@ -205,8 +312,8 @@ public sealed class MigrationService
             await _adb.RootShellAsync(phoneSerial, $"rm -f {Q(tarOnPhone)}", ct);
 
             if (ex.Combined.Contains("OK"))
-                return new TransferResult(pkg, true, size, $"uid {uid}");
-            return new TransferResult(pkg, false, size, "extract failed: " + ex.Combined.Trim());
+                return new TransferResult(pkg, true, size, $"uid {uid}", sha256);
+            return new TransferResult(pkg, false, size, "extract failed: " + ex.Combined.Trim(), sha256);
         }
         finally
         {
@@ -228,6 +335,7 @@ public sealed class MigrationService
         var tarOnEmu = $"/sdcard/{pkg}_obb.tar";
         var local = Path.Combine(CacheRoot, $"{pkg}_obb.tar");
         Directory.CreateDirectory(CacheRoot);
+        string? sha256 = null;
 
         var exists = await _adb.RootShellAsync(phoneSerial,
             $"[ -d {Q($"/storage/emulated/0/Android/obb/{pkg}")} ] && echo yes", ct);
@@ -248,16 +356,17 @@ public sealed class MigrationService
             if (!pull.Success) return new TransferResult(pkg, false, size, "obb pull failed");
             if (!AppService.TryValidateDataTarForImport(local, pkg, out var tarDetail))
                 return new TransferResult(pkg, false, size, "unsafe obb tar: " + tarDetail);
+            sha256 = ComputeSha256(local);
             var push = await _adb.PushAsync(emuSerial, local, tarOnEmu, ct);
-            if (!push.Success) return new TransferResult(pkg, false, size, "obb push failed");
+            if (!push.Success) return new TransferResult(pkg, false, size, "obb push failed", sha256);
 
             var ex = await _adb.ShellAsync(emuSerial,
                 $"mkdir -p {Q($"/storage/emulated/0/Android/obb/{pkg}")} && cd /storage/emulated/0/Android/obb && tar -xf {Q(tarOnEmu)} && echo OK", ct);
             await _adb.ShellAsync(emuSerial, $"rm -f {Q(tarOnEmu)}", ct);
             await _adb.RootShellAsync(phoneSerial, $"rm -f {Q(tarOnPhone)}", ct);
             if (ex.Combined.Contains("OK"))
-                return new TransferResult(pkg, true, size, "obb ok");
-            return new TransferResult(pkg, false, size, "obb extract failed");
+                return new TransferResult(pkg, true, size, "obb ok", sha256);
+            return new TransferResult(pkg, false, size, "obb extract failed", sha256);
         }
         finally
         {
@@ -275,6 +384,7 @@ public sealed class MigrationService
         var tarOnEmu = $"/sdcard/{pkg}_ext.tar";
         var local = Path.Combine(CacheRoot, $"{pkg}_ext.tar");
         Directory.CreateDirectory(CacheRoot);
+        string? sha256 = null;
 
         var exists = await _adb.RootShellAsync(phoneSerial,
             $"[ -d {Q($"/storage/emulated/0/Android/data/{pkg}")} ] && echo yes", ct);
@@ -295,8 +405,9 @@ public sealed class MigrationService
             if (!pull.Success) return new TransferResult(pkg, false, size, "ext pull failed");
             if (!AppService.TryValidateDataTarForImport(local, pkg, out var tarDetail))
                 return new TransferResult(pkg, false, size, "unsafe ext tar: " + tarDetail);
+            sha256 = ComputeSha256(local);
             var push = await _adb.PushAsync(emuSerial, local, tarOnEmu, ct);
-            if (!push.Success) return new TransferResult(pkg, false, size, "ext push failed");
+            if (!push.Success) return new TransferResult(pkg, false, size, "ext push failed", sha256);
 
             var ex = await _adb.RootShellAsync(emuSerial,
                 $"mkdir -p {Q($"/storage/emulated/0/Android/data/{pkg}")} && cd /storage/emulated/0/Android/data && tar -xf {Q(tarOnEmu)} && echo OK",
@@ -304,8 +415,8 @@ public sealed class MigrationService
             await _adb.RootShellAsync(emuSerial, $"rm -f {Q(tarOnEmu)}", ct);
             await _adb.RootShellAsync(phoneSerial, $"rm -f {Q(tarOnPhone)}", ct);
             if (ex.Combined.Contains("OK"))
-                return new TransferResult(pkg, true, size, "ext ok");
-            return new TransferResult(pkg, false, size, "ext extract failed");
+                return new TransferResult(pkg, true, size, "ext ok", sha256);
+            return new TransferResult(pkg, false, size, "ext extract failed", sha256);
         }
         finally
         {
@@ -336,19 +447,39 @@ public sealed class MigrationService
     public string WriteReceipt(MigrationReceipt receipt)
     {
         Directory.CreateDirectory(ReceiptDirectory);
-        var name = $"migration-{DateTime.Now:yyyyMMdd-HHmmss}.json";
+        if (string.IsNullOrWhiteSpace(receipt.ReceiptId))
+            receipt.ReceiptId = NewReceiptId();
+
+        var safeId = new string(receipt.ReceiptId
+            .Where(c => char.IsLetterOrDigit(c) || c is '-' or '_')
+            .ToArray());
+        if (string.IsNullOrWhiteSpace(safeId)) safeId = NewReceiptId();
+        receipt.ReceiptId = safeId;
+        var name = $"migration-{safeId}.json";
         var path = Path.Combine(ReceiptDirectory, name);
         var json = JsonSerializer.Serialize(receipt, new JsonSerializerOptions { WriteIndented = true });
-        File.WriteAllText(path, json);
+        var temp = path + $".{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllText(temp, json);
+            File.Move(temp, path, overwrite: true);
+        }
+        finally
+        {
+            try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+        }
         _log.Info($"Migration receipt: {path}");
         return path;
     }
+
+    public static string NewReceiptId() =>
+        $"{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}";
 
     public static MigrationReceipt? ReadLatestReceipt()
     {
         if (!Directory.Exists(ReceiptDirectory)) return null;
         var latest = Directory.EnumerateFiles(ReceiptDirectory, "migration-*.json")
-            .OrderByDescending(f => f)
+            .OrderByDescending(File.GetLastWriteTimeUtc)
             .FirstOrDefault();
         if (latest is null) return null;
         try
@@ -367,9 +498,18 @@ public sealed class MigrationService
         bool EmulatorRooted,
         IReadOnlyList<string> Scopes,
         IReadOnlyList<string> Blockers,
-        string Summary)
+        string Summary,
+        long StagingBytes = 0,
+        long? EmulatorFreeBytes = null,
+        long? LocalFreeBytes = null,
+        int UnknownBackupCount = 0,
+        long ApkBytes = 0,
+        long InternalBytes = 0,
+        long ExternalBytes = 0,
+        long ObbBytes = 0)
     {
         public bool CanProceed => Blockers.Count == 0;
+        public long RequiredBytes => EstimatedSizeBytes + StagingBytes;
     }
 
     public async Task<DryRunResult> DryRunAsync(
@@ -397,9 +537,17 @@ public sealed class MigrationService
             blockers.Add("Phone is not rooted — internal data copy requires root on the source.");
         if (doInternal && !emuRooted)
             blockers.Add("Emulator is not rooted — internal data restore requires root on the target.");
+        if ((doExternal || doObb) && !phoneRooted)
+            blockers.Add("Phone is not rooted — selected external/OBB archive scopes require root on the source.");
+        if (doExternal && !emuRooted)
+            blockers.Add("Emulator is not rooted — external data restore requires root on the target.");
 
         int noBackupCount = 0;
-        long estimatedSize = 0;
+        int unknownBackupCount = 0;
+        long apkBytes = 0;
+        long internalBytes = 0;
+        long externalBytes = 0;
+        long obbBytes = 0;
 
         foreach (var pkg in packages)
         {
@@ -411,36 +559,86 @@ public sealed class MigrationService
                 {
                     var stat = await _adb.ShellAsync(phoneSerial, $"stat -c %s {Q(path)}", ct);
                     if (long.TryParse(stat.StdOut.Trim(), out var apkSize))
-                        estimatedSize += apkSize;
+                        apkBytes += apkSize;
                 }
             }
 
             if (doInternal && phoneRooted)
             {
                 var dataSize = await _adb.DataSizeAsync(phoneSerial, pkg, ct);
-                estimatedSize += dataSize;
+                internalBytes += dataSize;
             }
 
-            if (!await AllowsBackupAsync(phoneSerial, pkg, ct))
-                noBackupCount++;
+            if (doExternal)
+                externalBytes += await EstimateDirectorySizeAsync(phoneSerial,
+                    $"/storage/emulated/0/Android/data/{pkg}", ct);
+            if (doObb)
+                obbBytes += await EstimateDirectorySizeAsync(phoneSerial,
+                    $"/storage/emulated/0/Android/obb/{pkg}", ct);
+
+            if (doInternal)
+            {
+                var policy = await GetBackupPolicyAsync(phoneSerial, pkg, ct);
+                if (policy == BackupPolicyStatus.Disabled) noBackupCount++;
+                if (policy == BackupPolicyStatus.Unknown) unknownBackupCount++;
+            }
         }
 
         if (doInternal && noBackupCount > 0 && !forceDataForNoBackup)
             _log.Detail($"{noBackupCount} package(s) have allowBackup=false; their internal data will be skipped.");
+        if (doInternal && unknownBackupCount > 0 && !forceDataForNoBackup)
+            blockers.Add($"Backup policy could not be read for {unknownBackupCount} package(s); enable the explicit force-data override or fix adb access.");
+
+        var estimatedSize = apkBytes + internalBytes + externalBytes + obbBytes;
+        var stagingBytes = new[] { apkBytes, internalBytes, externalBytes, obbBytes }.Max();
+        var requiredBytes = estimatedSize + stagingBytes;
 
         var emuFree = await GetDeviceFreeSpaceAsync(emuSerial, ct);
-        if (emuFree.HasValue && estimatedSize > emuFree.Value)
-            blockers.Add($"Estimated transfer ({estimatedSize / 1024 / 1024} MB) exceeds emulator free space ({emuFree.Value / 1024 / 1024} MB).");
+        if (emuFree.HasValue && requiredBytes > emuFree.Value)
+            blockers.Add($"Estimated transfer plus staging ({requiredBytes / 1024 / 1024} MB) exceeds emulator free space ({emuFree.Value / 1024 / 1024} MB).");
+
+        var localFree = GetLocalFreeSpace();
+        if (localFree.HasValue && stagingBytes > localFree.Value)
+            blockers.Add($"Local staging ({stagingBytes / 1024 / 1024} MB) exceeds available space ({localFree.Value / 1024 / 1024} MB).");
 
         var summary = $"{packages.Count} package(s), scopes: [{string.Join(", ", scopes)}], " +
-                       $"est. {estimatedSize / 1024 / 1024} MB, " +
+                       $"apk {apkBytes / 1024 / 1024} MB, internal {internalBytes / 1024 / 1024} MB, " +
+                       $"external {externalBytes / 1024 / 1024} MB, obb {obbBytes / 1024 / 1024} MB, " +
+                       $"transfer {estimatedSize / 1024 / 1024} MB, staging {stagingBytes / 1024 / 1024} MB, " +
+                       $"required {requiredBytes / 1024 / 1024} MB, " +
                        $"phone root: {(phoneRooted ? "yes" : "no")}, " +
                        $"emu root: {(emuRooted ? "yes" : "no")}, " +
-                       $"{noBackupCount} no-backup" +
+                       $"{noBackupCount} no-backup, {unknownBackupCount} unknown backup policy" +
+                       (emuFree.HasValue ? $", emu free {emuFree.Value / 1024 / 1024} MB" : ", emu free unknown") +
+                       (localFree.HasValue ? $", local free {localFree.Value / 1024 / 1024} MB" : ", local free unknown") +
                        (blockers.Count > 0 ? $", BLOCKED: {string.Join("; ", blockers)}" : "");
 
         return new DryRunResult(packages.Count, noBackupCount, estimatedSize,
-            phoneRooted, emuRooted, scopes, blockers, summary);
+            phoneRooted, emuRooted, scopes, blockers, summary, stagingBytes,
+            emuFree, localFree, unknownBackupCount, apkBytes, internalBytes, externalBytes, obbBytes);
+    }
+
+    private async Task<long> EstimateDirectorySizeAsync(string serial, string path, CancellationToken ct)
+    {
+        try
+        {
+            var r = await _adb.ShellAsync(serial, $"du -sb {Q(path)} 2>/dev/null | awk '{{print $1}}'", ct);
+            if (long.TryParse(r.StdOut.Trim(), out var size)) return Math.Max(0, size);
+            var root = await _adb.RootShellAsync(serial, $"du -sb {Q(path)} 2>/dev/null | awk '{{print $1}}'", ct);
+            if (long.TryParse(root.StdOut.Trim(), out size)) return Math.Max(0, size);
+        }
+        catch { }
+        return 0;
+    }
+
+    private long? GetLocalFreeSpace()
+    {
+        try
+        {
+            var root = Path.GetPathRoot(CacheRoot);
+            return string.IsNullOrWhiteSpace(root) ? null : new DriveInfo(root).AvailableFreeSpace;
+        }
+        catch { return null; }
     }
 
     private async Task<long?> GetDeviceFreeSpaceAsync(string serial, CancellationToken ct)
@@ -461,6 +659,23 @@ public sealed class MigrationService
         long DataSizeBytes,
         bool LaunchedOk,
         string LogcatErrors);
+
+    public string UpdateReceiptValidation(MigrationReceipt receipt, IReadOnlyList<PostRestoreCheck> results)
+    {
+        receipt.ValidationTimestamp = DateTime.UtcNow.ToString("O");
+        receipt.Validation = results.Select(r => new MigrationValidationReceipt
+        {
+            Package = r.Package,
+            IsInstalled = r.IsInstalled,
+            DataSizeBytes = r.DataSizeBytes,
+            LaunchedOk = r.LaunchedOk,
+            LogcatErrors = r.LogcatErrors,
+        }).ToList();
+        receipt.Status = results.All(r => r.IsInstalled && r.LaunchedOk)
+            ? "validated"
+            : "validated-with-issues";
+        return WriteReceipt(receipt);
+    }
 
     public async Task<List<PostRestoreCheck>> ValidateRestoredPackagesAsync(
         string emuSerial,
@@ -523,13 +738,16 @@ public sealed class MigrationService
         string targetSerial,
         IReadOnlyList<string> scopes,
         IReadOnlyList<MigrationPackageReceipt> packages,
-        bool cancelled)
+        bool cancelled,
+        string status = "completed",
+        string? receiptId = null)
     {
         var totalBytes = packages.SelectMany(p => p.Legs).Sum(l => l.SizeBytes);
         var successCount = packages.Count(p => p.Success);
         var failCount = packages.Count(p => !p.Success);
         return new MigrationReceipt
         {
+            ReceiptId = string.IsNullOrWhiteSpace(receiptId) ? NewReceiptId() : receiptId,
             Timestamp = DateTime.UtcNow.ToString("O"),
             SourceSerial = sourceSerial,
             TargetSerial = targetSerial,
@@ -539,8 +757,48 @@ public sealed class MigrationService
             SuccessCount = successCount,
             FailCount = failCount,
             Cancelled = cancelled,
+            Status = cancelled && string.Equals(status, "completed", StringComparison.OrdinalIgnoreCase)
+                ? "cancelled"
+                : status,
         };
     }
+
+    /// <summary>The headless command that re-runs one failed leg.</summary>
+    public static string BuildRetryCommand(string sourceSerial, string targetSerial, string pkg, string leg)
+        => $"AndroidEmulatorPlus --headless --migrate --phone {sourceSerial} --emulator {targetSerial} --package {pkg} --leg {leg}";
+
+    /// <summary>Runs a single migration leg by its receipt name (apk, internal, external or obb).</summary>
+    public Task<TransferResult> TransferLegAsync(string phoneSerial, string emuSerial, string pkg, string leg, CancellationToken ct)
+        => leg.ToLowerInvariant() switch
+        {
+            "apk" => TransferApkAsync(phoneSerial, emuSerial, pkg, ct),
+            "internal" => TransferInternalDataAsync(phoneSerial, emuSerial, pkg, ct),
+            "external" => TransferExternalDataAsync(phoneSerial, emuSerial, pkg, ct),
+            "obb" => TransferObbAsync(phoneSerial, emuSerial, pkg, ct),
+            _ => Task.FromResult(new TransferResult(pkg, false, 0, $"unknown migration leg '{leg}'")),
+        };
+
+    private static string? ComputeSha256(IEnumerable<string> paths)
+    {
+        var entries = new List<string>();
+        foreach (var path in paths.OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase))
+        {
+            try
+            {
+                if (!File.Exists(path)) continue;
+                using var stream = File.OpenRead(path);
+                var hash = Convert.ToHexString(SHA256.HashData(stream));
+                entries.Add($"{Path.GetFileName(path)}:{new FileInfo(path).Length}:{hash}");
+            }
+            catch { }
+        }
+        return entries.Count == 0
+            ? null
+            : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("\n", entries))));
+    }
+
+    private static string? ComputeSha256(string path)
+        => ComputeSha256(new[] { path });
 
     private static string ParseFailReason(string output)
     {

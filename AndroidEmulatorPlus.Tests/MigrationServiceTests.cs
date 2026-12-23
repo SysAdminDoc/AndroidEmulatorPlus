@@ -110,6 +110,59 @@ public class MigrationServiceTests
     {
         var receipt = MigrationService.BuildReceipt("p", "e", ["apk"], [], cancelled: true);
         Assert.True(receipt.Cancelled);
+        Assert.Equal("cancelled", receipt.Status);
+        Assert.False(string.IsNullOrWhiteSpace(receipt.ReceiptId));
+    }
+
+    [Fact]
+    public void ParseBackupPolicy_fails_closed_when_output_is_unreadable()
+    {
+        Assert.Equal(BackupPolicyStatus.Unknown, MigrationService.ParseBackupPolicy("adb error"));
+        Assert.Equal(BackupPolicyStatus.Unknown, MigrationService.ParseBackupPolicy(string.Empty));
+        Assert.Equal(BackupPolicyStatus.Disabled,
+            MigrationService.ParseBackupPolicy("flags=[ HAS_CODE ALLOW_CLEAR_USER_DATA ]"));
+    }
+
+    [Fact]
+    public async Task PackageMetadata_parses_version_signer_and_backup_policy()
+    {
+        var adb = new FakeAdb
+        {
+            PackageDump = "versionName=3.14.15 versionCode=42\n" +
+                "signingCertificateSha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n" +
+                "flags=[ ALLOW_BACKUP ]\n",
+        };
+        var svc = new MigrationService(adb, new LogService());
+
+        var metadata = await svc.GetPackageMetadataAsync("phone", "com.example.app");
+
+        Assert.Equal("3.14.15", metadata.VersionName);
+        Assert.Equal(42, metadata.VersionCode);
+        Assert.Equal(64, metadata.SignerSha256?.Length);
+        Assert.Equal(BackupPolicyStatus.Allowed, metadata.BackupPolicy);
+    }
+
+    [Fact]
+    public async Task PackageMetadata_probe_lets_cancellation_through()
+    {
+        var svc = new MigrationService(new FakeAdb { Failure = "cancel-dump" }, new LogService());
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => svc.GetPackageMetadataAsync("phone", "com.example.app"));
+        await Assert.ThrowsAsync<OperationCanceledException>(() => svc.GetBackupPolicyAsync("phone", "com.example.app"));
+    }
+
+    [Fact]
+    public async Task TransferLeg_runs_the_named_leg_and_rejects_unknown_ones()
+    {
+        var svc = new MigrationService(new FakeAdb(), new LogService());
+
+        var data = await svc.TransferLegAsync("phone", "emu", "com.example.app", "internal", CancellationToken.None);
+        var bad = await svc.TransferLegAsync("phone", "emu", "com.example.app", "photos", CancellationToken.None);
+
+        Assert.True(data.Success, data.Detail);
+        Assert.NotNull(data.Sha256);
+        Assert.False(bad.Success);
+        Assert.Contains("photos", bad.Detail);
     }
 
     [Fact]
@@ -140,6 +193,25 @@ public class MigrationServiceTests
         Assert.Equal(1, result.TotalPackages);
     }
 
+    [Fact]
+    public async Task DryRun_includes_external_obb_and_staging_requirements()
+    {
+        var adb = new FakeAdb { PhoneRooted = true, EmuRooted = true };
+        var svc = new MigrationService(adb, new LogService());
+
+        var result = await svc.DryRunAsync("phone", "emu", ["com.example.app"],
+            doApk: false, doInternal: false, doExternal: true, doObb: true,
+            forceDataForNoBackup: false, CancellationToken.None);
+
+        Assert.Equal(4096, result.ExternalBytes);
+        Assert.Equal(4096, result.ObbBytes);
+        Assert.Equal(8192, result.EstimatedSizeBytes);
+        Assert.Equal(4096, result.StagingBytes);
+        Assert.Equal(12288, result.RequiredBytes);
+        Assert.Contains("external 0 MB", result.Summary);
+        Assert.Contains("obb 0 MB", result.Summary);
+    }
+
     private sealed class FakeAdb : AdbService
     {
         public FakeAdb() : base(new SdkLocator(), new LogService()) { }
@@ -147,6 +219,7 @@ public class MigrationServiceTests
         public string Failure { get; set; } = "";
         public bool PhoneRooted { get; set; } = true;
         public bool EmuRooted { get; set; } = true;
+        public string PackageDump { get; set; } = "flags=[ ALLOW_BACKUP ]\n";
         public List<(string serial, string remote, bool root)> Cleanup { get; } = new();
 
         public override Task<ProcessResult> ShellAsync(string serial, string command, CancellationToken ct = default)
@@ -160,7 +233,8 @@ public class MigrationServiceTests
             if (command.Contains("stat -c %s", StringComparison.Ordinal)) return Task.FromResult(new ProcessResult(0, "2048\n", ""));
             if (command.Contains("am force-stop", StringComparison.Ordinal)) return Ok();
             if (command.Contains("pm path", StringComparison.Ordinal)) return Task.FromResult(new ProcessResult(0, "package:/data/app/com.example.app/base.apk\n", ""));
-            if (command.Contains("pm dump", StringComparison.Ordinal)) return Task.FromResult(new ProcessResult(0, "flags=[ ALLOW_BACKUP ]\n", ""));
+            if (command.Contains("pm dump", StringComparison.Ordinal) && Failure == "cancel-dump") throw new OperationCanceledException();
+            if (command.Contains("pm dump", StringComparison.Ordinal)) return Task.FromResult(new ProcessResult(0, PackageDump, ""));
             if (command.Contains("df /data", StringComparison.Ordinal)) return Task.FromResult(new ProcessResult(0, "1048576\n", ""));
             return Ok();
         }
@@ -172,6 +246,8 @@ public class MigrationServiceTests
                 Cleanup.Add((serial, ExtractQuotedRemote(command), true));
                 return Ok();
             }
+            if (command.Contains("du -sb", StringComparison.Ordinal))
+                return Task.FromResult(new ProcessResult(0, "4096\n", ""));
             if (command.Contains("id", StringComparison.Ordinal) && !command.Contains("tar") && !command.Contains("stat"))
             {
                 var rooted = serial == "phone" ? PhoneRooted : EmuRooted;
@@ -179,8 +255,6 @@ public class MigrationServiceTests
                     ? new ProcessResult(0, "uid=0(root)\n", "")
                     : new ProcessResult(1, "", "Permission denied"));
             }
-            if (command.Contains("du -sb", StringComparison.Ordinal))
-                return Task.FromResult(new ProcessResult(0, "4096\n", ""));
             if (command.Contains("tar --exclude", StringComparison.Ordinal)) return Ok();
             if (command.Contains("stat -c %u", StringComparison.Ordinal))
                 return Task.FromResult(Failure == "uid"

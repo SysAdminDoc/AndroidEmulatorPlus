@@ -1,32 +1,19 @@
-using System.Text.RegularExpressions;
+using AndroidEmulatorPlus.Services;
 using Xunit;
 
 namespace AndroidEmulatorPlus.Tests;
 
 /// <summary>
-/// Verifies the parsing logic MigrationService.AllowsBackupAsync uses against
-/// several known shapes of `pm dump` output. The service itself runs against
-/// a real adb shell, so we test the regex/string match directly.
+/// Verifies the parsing logic MigrationService uses against several known
+/// shapes of <c>pm dump</c> output. An unreadable dump remains unknown so
+/// migration never silently treats it as permission.
 /// </summary>
 public class AllowBackupParsingTests
 {
-    private static bool Parse(string pmDump)
-    {
-        foreach (var line in pmDump.Split('\n'))
-        {
-            if (line.Contains("flags=", System.StringComparison.OrdinalIgnoreCase)
-                && line.Contains('[', System.StringComparison.Ordinal))
-            {
-                return line.Contains("ALLOW_BACKUP", System.StringComparison.Ordinal);
-            }
-        }
-        var m = Regex.Match(pmDump, @"allowBackup\s*=\s*(true|false)", RegexOptions.IgnoreCase);
-        if (m.Success) return m.Groups[1].Value.Equals("true", System.StringComparison.OrdinalIgnoreCase);
-        return true;
-    }
+    private static BackupPolicyStatus Parse(string pmDump) => MigrationService.ParseBackupPolicy(pmDump);
 
     [Fact]
-    public void Flags_line_with_ALLOW_BACKUP_returns_true()
+    public void Flags_line_with_ALLOW_BACKUP_returns_allowed()
     {
         var dump = @"
 Packages:
@@ -34,11 +21,11 @@ Packages:
     userId=10100
     flags=[ ALLOW_BACKUP ALLOW_CLEAR_USER_DATA HAS_CODE ]
 ";
-        Assert.True(Parse(dump));
+        Assert.Equal(BackupPolicyStatus.Allowed, Parse(dump));
     }
 
     [Fact]
-    public void Flags_line_without_ALLOW_BACKUP_returns_false_when_followed_by_allowBackup_equals()
+    public void Flags_line_without_ALLOW_BACKUP_returns_disabled_when_followed_by_allowBackup_equals()
     {
         var dump = @"
 Packages:
@@ -46,31 +33,30 @@ Packages:
     flags=[ HAS_CODE ]
     allowBackup=false
 ";
-        Assert.False(Parse(dump));
+        Assert.Equal(BackupPolicyStatus.Disabled, Parse(dump));
     }
 
     [Fact]
-    public void Flags_line_without_ALLOW_BACKUP_returns_false_standalone()
+    public void Flags_line_without_ALLOW_BACKUP_returns_disabled_standalone()
     {
         var dump = @"
 Packages:
   Package [com.example.banking] (1234):
     flags=[ HAS_CODE ALLOW_CLEAR_USER_DATA ]
 ";
-        Assert.False(Parse(dump));
+        Assert.Equal(BackupPolicyStatus.Disabled, Parse(dump));
     }
 
     [Fact]
     public void Newer_aosp_allowBackup_true_explicit()
     {
         var dump = "allowBackup=true";
-        Assert.True(Parse(dump));
+        Assert.Equal(BackupPolicyStatus.Allowed, Parse(dump));
     }
 
     [Fact]
-    public void Empty_dump_assumes_true()
+    public void Empty_dump_is_unknown_and_not_allowed()
     {
-        // Conservative default: when we can't tell, run the migration.
-        Assert.True(Parse(""));
+        Assert.Equal(BackupPolicyStatus.Unknown, Parse(""));
     }
 }

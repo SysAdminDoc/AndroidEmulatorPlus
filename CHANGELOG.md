@@ -10,6 +10,15 @@ All notable changes to this project will be documented here. Format follows [Kee
 - External process execution now starts output readers before stdin writes,
   captures duration/timeout/cancellation/cleanup metadata, and exposes awaited
   streaming handles for sdkmanager, logcat, and screen recording.
+- Migration now writes one atomic, incrementally updated receipt per run with
+  package metadata, tri-state backup policy, per-leg hashes/errors/retry
+  commands, full-scope dry-run sizing, failed-leg-only retry, and persisted
+  post-restore validation.
+- Added `--headless --migrate`, which copies one part of one app (APK, internal
+  data, external data or OBB) from a phone to an emulator. Receipts now give
+  this command for anything that failed.
+- Canceling a migration now stops it while it's still reading package details,
+  instead of carrying on to the next app.
 
 ## [0.2.8] — 2026-08-11
 

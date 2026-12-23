@@ -59,6 +59,9 @@ public sealed class HeadlessRunner
         var emuSvc = sp.GetRequiredService<EmulatorService>();
         var adb = sp.GetRequiredService<AdbService>();
 
+        if (opts.Migrate)
+            return await RunMigrateLegAsync(sp.GetRequiredService<MigrationService>(), log, opts);
+
         if (opts.CreateAvd is not null)
         {
             log.Info($"Creating AVD '{opts.CreateAvd}'...");
@@ -152,6 +155,23 @@ public sealed class HeadlessRunner
         return 0;
     }
 
+    private static async Task<int> RunMigrateLegAsync(MigrationService migration, LogService log, HeadlessOptions opts)
+    {
+        if (opts.Phone is null || opts.Emulator is null || opts.Package is null || opts.Leg is null)
+        {
+            Console.Error.WriteLine("--migrate needs --phone, --emulator, --package and --leg.");
+            return 2;
+        }
+        var r = await migration.TransferLegAsync(opts.Phone, opts.Emulator, opts.Package, opts.Leg, CancellationToken.None);
+        if (!r.Success)
+        {
+            Console.Error.WriteLine($"{opts.Leg} failed for {opts.Package}: {r.Detail}");
+            return 1;
+        }
+        log.Success($"{opts.Leg} ok for {opts.Package} ({r.Detail}).");
+        return 0;
+    }
+
     private static async Task<Models.Device?> FindTargetEmulatorAsync(AdbService adb, string avdName)
     {
         var emulators = (await adb.ListDevicesAsync())
@@ -180,6 +200,11 @@ public sealed class HeadlessRunner
               --avd <name>           Target an existing AVD (for --root / --install-apps)
               --root                 Root the AVD with Magisk after creating/launching
               --install-apps <apks>  Install one or more APK files (space-separated, must be last)
+              --migrate              Copy one app leg from a phone to an emulator. Needs:
+                --phone <serial>       Source phone
+                --emulator <serial>    Target emulator
+                --package <name>       App package
+                --leg <name>           apk, internal, external or obb
               --help                 Show this help
             """);
     }
@@ -192,6 +217,11 @@ public sealed class HeadlessRunner
         public string? Device;
         public string? TargetAvd;
         public bool Root;
+        public bool Migrate;
+        public string? Phone;
+        public string? Emulator;
+        public string? Package;
+        public string? Leg;
         public List<string> InstallApks = [];
     }
 
@@ -221,6 +251,21 @@ public sealed class HeadlessRunner
                     break;
                 case "--root":
                     opts.Root = true;
+                    break;
+                case "--migrate":
+                    opts.Migrate = true;
+                    break;
+                case "--phone":
+                    if (i + 1 < args.Length) opts.Phone = args[++i];
+                    break;
+                case "--emulator":
+                    if (i + 1 < args.Length) opts.Emulator = args[++i];
+                    break;
+                case "--package":
+                    if (i + 1 < args.Length) opts.Package = args[++i];
+                    break;
+                case "--leg":
+                    if (i + 1 < args.Length) opts.Leg = args[++i];
                     break;
                 case "--install-apps":
                     while (i + 1 < args.Length && !args[i + 1].StartsWith("--"))
