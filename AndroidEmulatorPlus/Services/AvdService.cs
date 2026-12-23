@@ -22,6 +22,11 @@ public sealed class AvdService
            && value.Length <= 128
            && Regex.IsMatch(value, @"^[A-Za-z0-9._-]+$");
 
+    /// <summary>True when an AVD, or a leftover AVD folder, already uses this name.</summary>
+    public bool IsNameTaken(string name)
+        => IsSafeAvdName(name) && _sdk.AvdHome is { } home
+           && (File.Exists(Path.Combine(home, name + ".ini")) || Directory.Exists(Path.Combine(home, name + ".avd")));
+
     public List<Avd> List()
     {
         var list = new List<Avd>();
@@ -104,12 +109,14 @@ public sealed class AvdService
     public async Task<ProcessResult> CreateAsync(string name, string sysImagePkg, string device = "pixel_7", CancellationToken ct = default)
     {
         if (!IsSafeAvdName(name)) return new ProcessResult(-1, "", "invalid AVD name");
+        if (IsNameTaken(name)) return new ProcessResult(-1, "", $"the name '{name}' is already in use in {_sdk.AvdHome}. Pick another name, or delete that AVD first");
         if (_sdk.AvdManagerBat is null)
             throw new InvalidOperationException("avdmanager.bat not found. Install cmdline-tools first.");
         var args = new List<string>
         {
             "/c", _sdk.AvdManagerBat,
-            "create", "avd", "--force",
+            // Never add --force: it erases an existing AVD of the same name.
+            "create", "avd",
             "-n", name,
             "-k", sysImagePkg,
             "-d", device,
@@ -165,7 +172,7 @@ public sealed class AvdService
         var dstIni = Path.Combine(_sdk.AvdHome, newName + ".ini");
         if (!Directory.Exists(srcDir) || !File.Exists(srcIni))
             throw new FileNotFoundException($"Source AVD not found: {sourceName}");
-        if (Directory.Exists(dstDir) || File.Exists(dstIni))
+        if (IsNameTaken(newName))
             throw new InvalidOperationException($"An AVD named '{newName}' already exists.");
 
         _log.Info($"Duplicating AVD '{sourceName}' → '{newName}' (this may take a few seconds for large userdata)…");

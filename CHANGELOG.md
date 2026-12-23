@@ -74,6 +74,9 @@ All notable changes to this project will be documented here. Format follows [Kee
   and says so when `config.ini` has a value it can't read.
 - Refreshing the Configure tab, or resizing a disk, no longer jumps to the first
   AVD in the list.
+- Creating an AVD with a name that's already taken is refused. It used to erase
+  the existing AVD, along with its apps and data. This covers the form, templates
+  and `--create-avd`.
 
 ## [0.2.8] — 2026-08-11
 

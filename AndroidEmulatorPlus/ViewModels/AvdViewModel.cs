@@ -353,6 +353,11 @@ public sealed partial class AvdViewModel : ObservableObject
             _log.Warning("AVD names may contain only letters, digits, '.', '_' and '-'.");
             return;
         }
+        if (_avds.IsNameTaken(NewName.Trim()))
+        {
+            _log.Warning($"An AVD named '{NewName.Trim()}' already exists. Pick another name.");
+            return;
+        }
         IsBusy = true;
         try
         {
@@ -410,6 +415,7 @@ public sealed partial class AvdViewModel : ObservableObject
                 var t = text?.Trim() ?? "";
                 if (string.IsNullOrEmpty(t)) return "Name cannot be empty.";
                 if (!AvdService.IsSafeAvdName(t)) return "Only letters, digits, '.', '_' and '-' are allowed.";
+                if (_avds.IsNameTaken(t)) return $"An AVD named '{t}' already exists.";
                 return null;
             });
         if (avdName is null) return;
