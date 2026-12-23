@@ -349,54 +349,18 @@ public sealed class MagiskService
 
     public static bool TryValidateModuleZip(string localZip, out string detail)
     {
+        var inspection = SafeArchive.InspectZip(localZip, unpackedOnDevice: true);
+        detail = inspection.Detail;
+        if (!inspection.Ok) return false;
+
         try
         {
             using var zip = ZipFile.OpenRead(localZip);
-            if (zip.Entries.Count == 0)
-            {
-                detail = "archive is empty";
-                return false;
-            }
-
-            var hasModuleProp = false;
-            foreach (var entry in zip.Entries)
-            {
-                var name = entry.FullName.Replace('\\', '/').Trim();
-                if (string.IsNullOrWhiteSpace(name)) continue;
-                var isDirectory = name.EndsWith("/", StringComparison.Ordinal);
-                if (name.StartsWith("/", StringComparison.Ordinal) || name.Contains('\0'))
-                {
-                    detail = $"absolute or invalid path '{entry.FullName}'";
-                    return false;
-                }
-
-                var parts = name.Split('/', StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Any(static part => part == ".."))
-                {
-                    detail = $"path traversal entry '{entry.FullName}'";
-                    return false;
-                }
-
-                if (!isDirectory
-                    && parts.Length == 1
-                    && parts[0].Equals("module.prop", StringComparison.OrdinalIgnoreCase))
-                    hasModuleProp = true;
-            }
-
-            if (!hasModuleProp)
-            {
-                detail = "module.prop missing at archive root";
-                return false;
-            }
-
-            detail = "ok";
-            return true;
+            if (zip.Entries.Any(static e => e.FullName.Equals("module.prop", StringComparison.OrdinalIgnoreCase))) return true;
+            detail = "module.prop missing at archive root";
         }
-        catch (Exception ex)
-        {
-            detail = ex.Message;
-            return false;
-        }
+        catch (Exception ex) { detail = ex.Message; }
+        return false;
     }
 
     private bool VerifyDownloadedAsset(string label, string key, string path, string? expectedSha256)

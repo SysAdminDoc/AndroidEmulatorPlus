@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Collections.ObjectModel;
 using System.IO;
-using System.IO.Compression;
 using AndroidEmulatorPlus.Services;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -275,7 +274,9 @@ public sealed partial class InstallViewModel : ObservableObject
                 CmdlineToolsNote = "";
             }
             Step = "Downloading command-line tools…";
-            var zip = Path.Combine(Path.GetTempPath(), "android-cmdline-tools.zip");
+            // Named after the version, so a partial download only resumes into the same version.
+            var zip = Path.Combine(CacheDiagnosticsService.RootAvdDir, Path.GetFileName(new Uri(res.Url).LocalPath));
+            Directory.CreateDirectory(Path.GetDirectoryName(zip)!);
             HasDownloadProgress = true;
             IsDownloadProgressIndeterminate = true;
             DownloadProgress = 0;
@@ -294,17 +295,22 @@ public sealed partial class InstallViewModel : ObservableObject
             }
 
             Step = "Extracting…";
-            var staging = Path.Combine(sdkRoot, "cmdline-tools-staging");
-            if (Directory.Exists(staging)) Directory.Delete(staging, true);
-            ZipFile.ExtractToDirectory(zip, staging);
-
-            // Move to the canonical layout: cmdline-tools/latest
+            var staging = Path.Combine(sdkRoot, $".aep-cmdline-tools-{Guid.NewGuid():N}");
             var latestDir = Path.Combine(sdkRoot, "cmdline-tools", "latest");
-            Directory.CreateDirectory(Path.GetDirectoryName(latestDir)!);
-            if (Directory.Exists(latestDir)) Directory.Delete(latestDir, true);
-            var unzippedRoot = Path.Combine(staging, "cmdline-tools");
-            Directory.Move(unzippedRoot, latestDir);
-            try { Directory.Delete(staging, true); } catch { }
+            try
+            {
+                await Task.Run(() => SafeArchive.ExtractZip(zip, staging, ct: ct), ct);
+                var tools = Path.Combine(staging, "cmdline-tools");
+                if (!File.Exists(Path.Combine(tools, "bin", "sdkmanager.bat")))
+                    throw new InvalidOperationException("the download has no sdkmanager in it; the installed tools were left alone.");
+                SafeArchive.ReplaceFolder(tools, latestDir, Path.Combine(staging, "previous"));
+            }
+            finally
+            {
+                // If the old tools couldn't be put back, they're still in here.
+                if (!Directory.Exists(Path.Combine(staging, "previous")) || Directory.Exists(latestDir))
+                    try { Directory.Delete(staging, true); } catch { }
+            }
             try { File.Delete(zip); } catch { }
 
             _log.Success($"Installed command-line tools at {latestDir}");

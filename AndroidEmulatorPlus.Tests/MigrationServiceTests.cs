@@ -171,8 +171,7 @@ public class MigrationServiceTests
         var adb = new FakeAdb { PhoneRooted = false, EmuRooted = true };
         var svc = new MigrationService(adb, new LogService());
 
-        var result = await svc.DryRunAsync("phone", "emu", ["com.example.app"],
-            doApk: true, doInternal: true, doExternal: false, doObb: false,
+        var result = await svc.DryRunAsync("phone", "emu", [new MigrationItem("com.example.app", ["apk", "internal"])],
             forceDataForNoBackup: false, CancellationToken.None);
 
         Assert.False(result.CanProceed);
@@ -185,8 +184,7 @@ public class MigrationServiceTests
         var adb = new FakeAdb { PhoneRooted = false, EmuRooted = false };
         var svc = new MigrationService(adb, new LogService());
 
-        var result = await svc.DryRunAsync("phone", "emu", ["com.example.app"],
-            doApk: true, doInternal: false, doExternal: false, doObb: false,
+        var result = await svc.DryRunAsync("phone", "emu", [new MigrationItem("com.example.app", ["apk"])],
             forceDataForNoBackup: false, CancellationToken.None);
 
         Assert.True(result.CanProceed);
@@ -199,8 +197,7 @@ public class MigrationServiceTests
         var adb = new FakeAdb { PhoneRooted = true, EmuRooted = true };
         var svc = new MigrationService(adb, new LogService());
 
-        var result = await svc.DryRunAsync("phone", "emu", ["com.example.app"],
-            doApk: false, doInternal: false, doExternal: true, doObb: true,
+        var result = await svc.DryRunAsync("phone", "emu", [new MigrationItem("com.example.app", ["external", "obb"])],
             forceDataForNoBackup: false, CancellationToken.None);
 
         Assert.Equal(4096, result.ExternalBytes);
@@ -224,7 +221,7 @@ public class MigrationServiceTests
 
         public override Task<ProcessResult> ShellAsync(string serial, string command, CancellationToken ct = default)
         {
-            if (command.Contains("rm -f ", StringComparison.Ordinal))
+            if (command.StartsWith("rm -f ", StringComparison.Ordinal))
             {
                 Cleanup.Add((serial, ExtractQuotedRemote(command), false));
                 return Ok();
@@ -241,7 +238,7 @@ public class MigrationServiceTests
 
         public override Task<ProcessResult> RootShellAsync(string serial, string command, CancellationToken ct = default)
         {
-            if (command.Contains("rm -f ", StringComparison.Ordinal))
+            if (command.StartsWith("rm -f ", StringComparison.Ordinal))
             {
                 Cleanup.Add((serial, ExtractQuotedRemote(command), true));
                 return Ok();

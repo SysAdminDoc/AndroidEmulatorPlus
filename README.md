@@ -53,7 +53,7 @@ pills:
 | **① Install / SDK** | Detect Android SDK at standard locations. Download the command-line tools (~150 MB) with visible progress, HTTP Range resume, and SHA-256 verification, then lay them out at `cmdline-tools/latest`. Accept all SDK licenses in one click. Run `emulator -accel-check` with one-click remediation links on failure. Check and update managed SDK packages (`emulator`, `platform-tools`, installed system images). Surface the rolling `crash.log` tail. |
 | **② AVDs** | List existing AVDs with badge / running state. Launch / Cold Boot / Stop / "Launch with options…" (cold/wipe/headless/`-http-proxy`/`-dns-server`/cameras). Per-AVD overflow: Show on disk, Rename, Duplicate, Snapshots, Desktop shortcut, Delete (with confirm). Create from any installed system image. "Browse online…" runs `sdkmanager --list` to install new images on demand. |
 | **③ Root** | Patch the AVD's `ramdisk.img` with the latest Magisk via [rootAVD](https://gitlab.com/newbit/rootAVD) (revision-pinned). GitHub `digest` field is cross-checked against the in-tree manifest for supply-chain defense in depth. Magisk shell-policy persistence so `adb shell su` is headless thereafter. Inline "Launch & root" CTA if no emulator is attached. "Dry run (LISTONLY)" preview. **Modules…** sub-dialog installs Shamiko / LSPosed / PlayIntegrityFork / Tricky Store / Zygisk Detach (or arbitrary local `.zip`). Security-testing actions install a Burp/mitmproxy CA into the Magisk-backed system trust store and deploy/stop `frida-server` for the attached rooted emulator. |
-| **④ Migrate from Phone** | Detects a USB or Wi-Fi-paired phone (`adb pair` flow built in). Lists user packages with a `⚠ no-backup` pill for apps that declared `android:allowBackup="false"`. Pulls each APK (split-aware), installs on the emulator, then `tar`s `/data/data/<pkg>` over with UID remap + `restorecon`. Optional passes for `/sdcard/Android/data/<pkg>` and `/sdcard/Android/obb/<pkg>`. Force-stop the source app on the phone first to avoid torn SQLite DBs. Phone-side tar flavor is auto-detected (toybox vs. find-prune fallback). |
+| **④ Migrate from Phone** | Detects a USB or Wi-Fi-paired phone (`adb pair` flow built in). Lists user packages with a "No backup" pill for apps that declared `android:allowBackup="false"` and "Backup unknown" when that couldn't be read. Pulls each APK (split-aware), installs on the emulator, then `tar`s `/data/data/<pkg>` over with UID remap + `restorecon`. Optional passes for `/sdcard/Android/data/<pkg>` and `/sdcard/Android/obb/<pkg>`. Force-stop the source app on the phone first to avoid torn SQLite DBs. Phone-side tar flavor is auto-detected (toybox vs. find-prune fallback). |
 | **⑤ Apps / Debloat** | Inventory installed apps (include system / disabled toggles, per-row tag pill). Apksigner signature verification before install with a cert-mismatch warning vs. the installed package. Multi-select uninstall or "Disable for user 0" (reversible). Drag-and-drop install for `.apk` / `.apks` / `.xapk` / `.apkm` (bundles auto-extracted, base APK ordered first, OBBs pushed). JSON-driven debloat presets (Google / Samsung / Pixel / Xiaomi / OnePlus / Motorola / Huawei / Nothing); override at `%LOCALAPPDATA%\AndroidEmulatorPlus\presets\bloat.json`. Per-app data export → ZIP and Import from ZIP for cold archival. Compute per-app data size on demand (`du -sb /data/data/<pkg>`). |
 | **⑥ Configure** | Edit `config.ini`: RAM / vCPUs / disk size / fastboot flags. Screen preset picker (Pixel 7 through Pixel 10 Pro Fold / Tablet / Fold / Nexus / TV). GPU mode picker (`hw.gpu.mode`: host / swiftshader_indirect / angle_indirect / guest / off) with inline guidance for VM / RDP scenarios. Resize the qcow2 partition with `qemu-img`, optionally wiping data so the inner ext4 actually grows (typed `WIPE` confirmation listing every snapshot about to be destroyed). |
 | **⑦ Logcat** | Dedicated tab streaming `adb logcat -v threadtime` from the attached emulator with priority + package filters. Clear buffer (`logcat -c`) / Clear view / Save to file. Virtualizing 5000-line ring. |
@@ -121,7 +121,7 @@ duplicate file-tree contract, debloat-preset merge, `allowBackup`
 parsing, known-hashes manifest schema, CA certificate hashing, Frida release
 asset selection and digest verification, ADB trust diagnostics, SDK package update parsing, HTTP Range download resume, safe ZIP extraction preflight, and
 remote migration/import staging cleanup failure paths. The current suite has
-256 tests.
+588 tests.
 
 ## Project planning
 
@@ -154,7 +154,9 @@ AndroidEmulatorPlus.exe --headless --migrate --phone <serial> --emulator <serial
 ```
 
 `--leg` takes `apk`, `internal`, `external` or `obb`. The exit code is 0 when
-the copy worked, 1 when it failed and 2 when an option is missing.
+the copy worked, 1 when it failed and 2 when an option is missing or wrong. For
+an app that opts out of backups, `internal` also needs `--force-no-backup`. When
+the part belongs to your last migration, its receipt is updated too.
 
 ## Supply-chain hardening
 

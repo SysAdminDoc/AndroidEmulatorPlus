@@ -48,6 +48,17 @@ public sealed class HeadlessRunner
             return 0;
         }
 
+        if (opts.Migrate && (opts.Phone is null || opts.Emulator is null || opts.Package is null || opts.Leg is null))
+        {
+            Console.Error.WriteLine("--migrate needs --phone, --emulator, --package and --leg.");
+            return 2;
+        }
+        if (opts.Migrate && (!AdbService.IsSafeAndroidPackageName(opts.Package!) || !MigrationRunner.LegOrder.Contains(opts.Leg!)))
+        {
+            Console.Error.WriteLine("--package has to be an app's package name, and --leg one of: " + string.Join(", ", MigrationRunner.LegOrder));
+            return 2;
+        }
+
         sdk.Refresh();
         if (!sdk.IsReady)
         {
@@ -60,7 +71,7 @@ public sealed class HeadlessRunner
         var adb = sp.GetRequiredService<AdbService>();
 
         if (opts.Migrate)
-            return await RunMigrateLegAsync(sp.GetRequiredService<MigrationService>(), log, opts);
+            return await RunMigrateLegAsync(sp.GetRequiredService<MigrationService>(), adb, log, opts.Phone!, opts.Emulator!, opts.Package!, opts.Leg!, opts.ForceNoBackup);
 
         if (opts.CreateAvd is not null)
         {
@@ -155,21 +166,43 @@ public sealed class HeadlessRunner
         return 0;
     }
 
-    private static async Task<int> RunMigrateLegAsync(MigrationService migration, LogService log, HeadlessOptions opts)
+    /// <summary>Copies one part of an app. 0 when it's copied or there was nothing to copy, otherwise 1.</summary>
+    public static async Task<int> RunMigrateLegAsync(
+        MigrationService migration, AdbService adb, LogService log, string phone, string emulator, string package, string leg, bool forceNoBackup)
     {
-        if (opts.Phone is null || opts.Emulator is null || opts.Package is null || opts.Leg is null)
+        MigrationLegReceipt done;
+        try
         {
-            Console.Error.WriteLine("--migrate needs --phone, --emulator, --package and --leg.");
-            return 2;
+            var avd = await adb.AvdNameForSerialAsync(emulator);
+            // When the last migration is the one this part belongs to, its receipt has to say the part is done now.
+            var last = migration.ReadLatestReceipt();
+            var prior = last is not null && last.SourceSerial == phone && last.TargetSerial == emulator
+                && (last.TargetAvd is null || last.TargetAvd == avd)
+                && last.Packages.Any(p => p.Package == package && p.Legs.Any(l => l.Leg == leg)) ? last : null;
+            var plan = new MigrationPlan(phone, emulator, [new MigrationItem(package, [leg])])
+            {
+                TargetAvd = avd,
+                CopyNoBackupData = forceNoBackup,
+                Prior = prior,
+            };
+            var receipt = await new MigrationRunner(migration, log).RunAsync(plan, null, r =>
+            {
+                if (prior is null) return;
+                try { migration.WriteReceipt(r); }
+                catch (Exception ex) { log.Warning("Failed to write migration receipt: " + ex.Message); }
+            }, CancellationToken.None);
+            done = receipt.Packages.Single(p => p.Package == package).Legs.Single(l => l.Leg == leg);
         }
-        var r = await migration.TransferLegAsync(opts.Phone, opts.Emulator, opts.Package, opts.Leg, CancellationToken.None);
-        if (!r.Success)
+        catch (Exception ex)
         {
-            Console.Error.WriteLine($"{opts.Leg} failed for {opts.Package}: {r.Detail}");
+            Console.Error.WriteLine($"{leg} failed for {package}: {ex.Message}");
             return 1;
         }
-        log.Success($"{opts.Leg} ok for {opts.Package} ({r.Detail}).");
-        return 0;
+        if (done.Status == "success") return 0;
+        Console.Error.WriteLine($"{leg} not copied for {package}: {done.Detail}");
+        if (leg == "internal" && !forceNoBackup)
+            Console.Error.WriteLine("On the command line, --force-no-backup copies an app's data even if the app doesn't allow backups.");
+        return 1;
     }
 
     private static async Task<Models.Device?> FindTargetEmulatorAsync(AdbService adb, string avdName)
@@ -205,6 +238,7 @@ public sealed class HeadlessRunner
                 --emulator <serial>    Target emulator
                 --package <name>       App package
                 --leg <name>           apk, internal, external or obb
+                --force-no-backup      Copy internal data even if the app doesn't allow backups
               --help                 Show this help
             """);
     }
@@ -222,6 +256,7 @@ public sealed class HeadlessRunner
         public string? Emulator;
         public string? Package;
         public string? Leg;
+        public bool ForceNoBackup;
         public List<string> InstallApks = [];
     }
 
@@ -265,7 +300,10 @@ public sealed class HeadlessRunner
                     if (i + 1 < args.Length) opts.Package = args[++i];
                     break;
                 case "--leg":
-                    if (i + 1 < args.Length) opts.Leg = args[++i];
+                    if (i + 1 < args.Length) opts.Leg = args[++i].ToLowerInvariant();
+                    break;
+                case "--force-no-backup":
+                    opts.ForceNoBackup = true;
                     break;
                 case "--install-apps":
                     while (i + 1 < args.Length && !args[i + 1].StartsWith("--"))

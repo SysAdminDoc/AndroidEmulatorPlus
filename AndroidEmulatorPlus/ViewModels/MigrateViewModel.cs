@@ -10,6 +10,7 @@ public sealed partial class MigrateViewModel : ObservableObject
 {
     private readonly AdbService _adb;
     private readonly MigrationService _mig;
+    private readonly MigrationRunner _runner;
     private readonly DeviceMonitor _monitor;
     private readonly ActiveDeviceContext _activeDevices;
     private readonly LogService _log;
@@ -56,6 +57,7 @@ public sealed partial class MigrateViewModel : ObservableObject
     {
         _adb = adb;
         _mig = mig;
+        _runner = new MigrationRunner(mig, log);
         _monitor = monitor;
         _activeDevices = activeDevices;
         _log = log;
@@ -77,6 +79,41 @@ public sealed partial class MigrateViewModel : ObservableObject
             else RefreshCache();
         };
         RefreshCache();
+        ShowUnfinished(_mig.ReadLatestReceipt());
+    }
+
+    /// <summary>Runs one operation at a time, busy and cancelable from before its first await.</summary>
+    private async Task RunExclusiveAsync(string step, Func<CancellationToken, Task> work)
+    {
+        if (IsBusy) return;
+        IsBusy = true;
+        StepText = step;
+        using var cts = _cts = new CancellationTokenSource();
+        try
+        {
+            await work(cts.Token);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            _log.Info("Canceled.");
+        }
+        finally
+        {
+            _cts = null;
+            IsBusy = false;
+            StepText = "";
+            ProgressFraction = 0;
+        }
+    }
+
+    /// <summary>Offers "Retry failed" for whatever the last migration left undone, also after a restart.</summary>
+    private void ShowUnfinished(MigrationReceipt? receipt)
+    {
+        var count = receipt is null ? 0 : MigrationRunner.Unfinished(receipt).Count;
+        HasFailedReceipt = count > 0;
+        FailedReceiptText = count > 0
+            ? $"{count} package(s) in the last migration aren't fully copied. 'Retry failed' copies only the parts that are missing."
+            : "";
     }
 
     private string ExplainMigrationSelection(Device? phone, Device? emulator)
@@ -194,12 +231,12 @@ public sealed partial class MigrateViewModel : ObservableObject
                     _ = d.BeginInvoke(() =>
                     {
                         if (generation == _refreshGeneration)
-                            app.AllowBackup = policy == BackupPolicyStatus.Allowed;
+                            app.BackupPolicy = policy;
                     });
                 }
                 else
                 {
-                    app.AllowBackup = policy == BackupPolicyStatus.Allowed;
+                    app.BackupPolicy = policy;
                 }
             }
         }
@@ -240,30 +277,27 @@ public sealed partial class MigrateViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private async Task ValidateRestoredAsync()
+    private Task ValidateRestoredAsync() => RunExclusiveAsync("Validating restored packages...", async ct =>
     {
-        if (IsBusy) return;
-        var receipt = MigrationService.ReadLatestReceipt();
+        var receipt = _mig.ReadLatestReceipt();
         if (receipt is null)
         {
             _log.Warning("No migration receipt found. Run a migration first.");
             return;
         }
-        var emu = _activeDevices.ResolveOnlineEmulator(_monitor.Current);
-        if (emu is null) { _log.Warning(_activeDevices.ExplainEmulatorSelection(_monitor.Current)); return; }
+        // The run went to this emulator, which may not be the one selected now.
+        if (!await IsReceiptTargetOnlineAsync(receipt, ct)) return;
 
         var packages = receipt.Packages.Where(p => p.Success).Select(p => p.Package).ToList();
         if (packages.Count == 0) { _log.Info("No successful packages in last receipt to validate."); return; }
 
-        IsBusy = true;
-        StepText = "Validating restored packages...";
-        _cts = new CancellationTokenSource();
         try
         {
-            var results = await _mig.ValidateRestoredPackagesAsync(emu.Serial, packages, _cts.Token);
+            var results = await _mig.ValidateRestoredPackagesAsync(receipt.TargetSerial, packages, ct);
             try
             {
-                _mig.UpdateReceiptValidation(receipt, results);
+                MigrationService.AddValidation(receipt, results);
+                _mig.WriteReceipt(receipt);
             }
             catch (Exception ex)
             {
@@ -274,291 +308,151 @@ public sealed partial class MigrateViewModel : ObservableObject
             HasValidateResult = true;
             ValidateText = $"Validated {results.Count}: {okCount} ok, {failCount} issues." +
                 string.Join("", results.Where(r => !r.LaunchedOk)
-                    .Take(5).Select(r => $"\n  {r.Package}: {(r.IsInstalled ? "launch failed" : "not installed")}"));
+                    .Take(5).Select(r => $"\n  {r.Package}: {(r.IsInstalled ? "didn't open or crashed" : "not installed")}"));
             _log.Success($"Post-restore validation: {okCount}/{results.Count} ok");
         }
-        catch (OperationCanceledException) { }
-        catch (Exception ex)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             ValidateText = "Validation failed: " + ex.Message;
             HasValidateResult = true;
         }
-        finally
-        {
-            IsBusy = false;
-            StepText = "";
-            _cts?.Dispose();
-            _cts = null;
-        }
-    }
+    });
 
     [RelayCommand]
-    private async Task DryRunAsync()
+    private Task DryRunAsync() => RunExclusiveAsync("Running dry-run preflight...", async ct =>
     {
-        if (IsBusy) return;
         var phone = _activeDevices.ResolveOnlinePhone(_monitor.Current);
         var emu = _activeDevices.ResolveOnlineEmulator(_monitor.Current);
         if (phone is null || emu is null) { _log.Warning(ExplainMigrationSelection(phone, emu)); return; }
-        var sel = Packages.Where(p => p.IsSelected).Select(p => p.Package).ToList();
-        if (sel.Count == 0) { _log.Warning("Select at least one package."); return; }
+        var items = SelectedItems();
+        if (items.Count == 0) { _log.Warning("Select at least one package and something to copy."); return; }
 
-        IsBusy = true;
-        StepText = "Running dry-run preflight...";
-        _cts = new CancellationTokenSource();
         try
         {
-            var result = await _mig.DryRunAsync(phone.Serial, emu.Serial, sel,
-                DoApk, DoInternal, DoExternal, DoObb, ForceDataForNoBackup, _cts.Token);
+            var result = await _mig.DryRunAsync(phone.Serial, emu.Serial, items, ForceDataForNoBackup, ct);
             HasDryRunResult = true;
             DryRunBlocked = !result.CanProceed;
             DryRunText = result.Summary;
             _log.Info("Dry-run: " + result.Summary);
         }
-        catch (OperationCanceledException) { }
-        catch (Exception ex)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             DryRunText = "Dry-run failed: " + ex.Message;
             HasDryRunResult = true;
             DryRunBlocked = false;
         }
-        finally
-        {
-            IsBusy = false;
-            StepText = "";
-            _cts?.Dispose();
-            _cts = null;
-        }
-    }
+    });
 
     [RelayCommand]
-    private async Task MigrateAsync()
+    private Task MigrateAsync() => RunExclusiveAsync("Starting...", async ct =>
     {
-        if (IsBusy) return;
         var phone = _activeDevices.ResolveOnlinePhone(_monitor.Current);
         var emu = _activeDevices.ResolveOnlineEmulator(_monitor.Current);
         if (phone is null || emu is null) { _log.Warning(ExplainMigrationSelection(phone, emu)); return; }
 
-        var sel = Packages.Where(p => p.IsSelected).ToList();
-        if (sel.Count == 0) { _log.Warning("Select at least one package."); return; }
+        var items = SelectedItems();
+        if (items.Count == 0) { _log.Warning("Select at least one package and something to copy."); return; }
 
-        await RunMigrationAsync(phone.Serial, emu.Serial, sel);
-    }
+        var avd = await _adb.AvdNameForSerialAsync(emu.Serial, ct);
+        await RunMigrationAsync(new MigrationPlan(phone.Serial, emu.Serial, items)
+        {
+            TargetAvd = avd,
+            CopyNoBackupData = ForceDataForNoBackup,
+        }, ct);
+    });
+
+    /// <summary>The checked apps with the parts that are on both for the run and for that app.</summary>
+    private List<MigrationItem> SelectedItems()
+        => Packages.Where(p => p.IsSelected)
+            .Select(p => new MigrationItem(p.Package, new[]
+            {
+                (Leg: "apk", On: DoApk && p.MigrateApk),
+                (Leg: "internal", On: DoInternal && p.MigrateInternal),
+                (Leg: "external", On: DoExternal && p.MigrateExternal),
+                (Leg: "obb", On: DoObb && p.MigrateObb),
+            }.Where(l => l.On).Select(l => l.Leg).ToList()))
+            .Where(i => i.Legs.Count > 0)
+            .ToList();
 
     [RelayCommand]
-    private async Task RetryFailedAsync()
+    private Task RetryFailedAsync() => RunExclusiveAsync("Starting...", async ct =>
     {
-        if (IsBusy) return;
-        var receipt = MigrationService.ReadLatestReceipt();
-        if (receipt is null || receipt.FailedPackages.Count == 0)
+        var receipt = _mig.ReadLatestReceipt();
+        var items = receipt is null ? [] : MigrationRunner.Unfinished(receipt);
+        if (receipt is null || items.Count == 0)
         {
-            _log.Info("No failed packages to retry.");
+            _log.Info("The last migration has nothing left to retry.");
             return;
         }
 
-        var phone = _activeDevices.ResolveOnlinePhone(_monitor.Current);
-        var emu = _activeDevices.ResolveOnlineEmulator(_monitor.Current);
-        if (phone is null || emu is null) { _log.Warning(ExplainMigrationSelection(phone, emu)); return; }
-
-        var retryLegs = receipt.Packages
-            .Where(p => !p.Success)
-            .ToDictionary(
-                p => p.Package,
-                p => p.Legs
-                    .Where(l => !l.Success && !string.Equals(l.Status, "skipped", StringComparison.OrdinalIgnoreCase))
-                    .Select(l => l.Leg)
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase),
-                StringComparer.Ordinal);
-        retryLegs = retryLegs
-            .Where(pair => pair.Value.Count > 0)
-            .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
-        if (retryLegs.Count == 0)
+        // Retry between the same two devices, whatever is selected now.
+        if (!_monitor.Current.Any(d => d.Serial == receipt.SourceSerial && d.IsOnline))
         {
-            _log.Info("The last receipt has no retryable failed legs.");
+            _log.Warning($"Connect {receipt.SourceSerial} to retry. The last migration came from that phone.");
             return;
         }
+        if (!await IsReceiptTargetOnlineAsync(receipt, ct)) return;
 
-        var failedSet = new HashSet<string>(retryLegs.Keys, StringComparer.Ordinal);
-        var toRetry = Packages.Where(p => failedSet.Contains(p.Package)).ToList();
-        if (toRetry.Count == 0)
+        _log.Info($"Retrying {items.Count} package(s), unfinished parts only: " +
+            string.Join(", ", items.Select(i => $"{i.Package} [{string.Join(",", i.Legs)}]")));
+        await RunMigrationAsync(new MigrationPlan(receipt.SourceSerial, receipt.TargetSerial, items)
         {
-            _log.Warning("Failed packages from last receipt not found in current package list.");
-            return;
-        }
+            CopyNoBackupData = ForceDataForNoBackup,
+            Prior = receipt,
+        }, ct);
+    });
 
-        var prior = receipt.SourceSerial == phone.Serial && receipt.TargetSerial == emu.Serial
-            ? receipt
-            : null;
-        _log.Info($"Retrying {toRetry.Count} package(s), failed legs only: " +
-            string.Join(", ", retryLegs.Select(p => $"{p.Key} [{string.Join(",", p.Value)}]")));
-        await RunMigrationAsync(phone.Serial, emu.Serial, toRetry, retryLegs, prior);
+    /// <summary>Serials like emulator-5554 get reused, so this also compares the AVD's name.</summary>
+    private async Task<bool> IsReceiptTargetOnlineAsync(MigrationReceipt receipt, CancellationToken ct)
+    {
+        var name = receipt.TargetAvd is { } known ? $"{known} ({receipt.TargetSerial})" : receipt.TargetSerial;
+        if (!_monitor.Current.Any(d => d.Serial == receipt.TargetSerial && d.IsOnline))
+        {
+            _log.Warning($"Start {name} first. The last migration went to that emulator.");
+            return false;
+        }
+        var avd = await _adb.AvdNameForSerialAsync(receipt.TargetSerial, ct);
+        if (receipt.TargetAvd is null || avd == receipt.TargetAvd) return true;
+        _log.Warning(avd is null
+            ? $"Couldn't read which AVD is running on {receipt.TargetSerial}, and the last migration went to {name}. Nothing was copied. Try again once it has started."
+            : $"The last migration went to {name}, but {avd} is running there now.");
+        return false;
     }
 
-    private async Task RunMigrationAsync(
-        string phoneSerial,
-        string emuSerial,
-        IReadOnlyList<AndroidApp> sel,
-        IReadOnlyDictionary<string, HashSet<string>>? retryLegs = null,
-        MigrationReceipt? priorReceipt = null)
+    private async Task RunMigrationAsync(MigrationPlan plan, CancellationToken ct)
     {
-        IsBusy = true;
         _refreshCts?.Cancel();
-        _cts = new CancellationTokenSource();
-        var ct = _cts.Token;
         _mig.ForceStopOnPhone = ForceStopOnPhone;
-        var packageReceipts = priorReceipt is null
-            ? new List<MigrationPackageReceipt>()
-            : priorReceipt.Packages.Select(CloneReceipt).ToList();
-        var scopes = priorReceipt?.Scopes.ToList() ?? BuildScopes();
-        var receiptId = string.IsNullOrWhiteSpace(priorReceipt?.ReceiptId)
-            ? MigrationService.NewReceiptId()
-            : priorReceipt.ReceiptId;
-        bool cancelled = false;
-        MigrationReceipt? finalReceipt = null;
-
-        TryWriteReceipt(MigrationService.BuildReceipt(
-            phoneSerial, emuSerial, scopes, packageReceipts, cancelled,
-            status: "in_progress", receiptId: receiptId));
         try
         {
-            int idx = 0;
-            foreach (var p in sel)
+            var receipt = await _runner.RunAsync(plan, (index, package) =>
             {
-                if (ct.IsCancellationRequested) { cancelled = true; break; }
-                idx++;
-                StepText = $"{idx}/{sel.Count}  {p.Package}";
-                ProgressFraction = (double)idx / sel.Count;
+                StepText = $"{index + 1}/{plan.Items.Count}  {package}";
+                ProgressFraction = (double)(index + 1) / plan.Items.Count;
+            }, TryWriteReceipt, ct);
 
-                var existing = packageReceipts.FirstOrDefault(x => x.Package == p.Package);
-                var legs = existing?.Legs.ToList() ?? [];
-                bool pkgOk = true;
-                var metadata = await _mig.GetPackageMetadataAsync(phoneSerial, p.Package, ct);
-                var requestedRetryLegs = retryLegs is not null && retryLegs.TryGetValue(p.Package, out var retrySet)
-                    ? retrySet
-                    : null;
-                bool ShouldRun(string leg, bool selected) => requestedRetryLegs is not null
-                    ? requestedRetryLegs.Contains(leg)
-                    : selected;
-
-                if (ShouldRun("apk", DoApk && p.MigrateApk))
-                {
-                    var r = await _mig.TransferApkAsync(phoneSerial, emuSerial, p.Package, ct);
-                    UpsertLeg(legs, CreateLeg(phoneSerial, emuSerial, p.Package, "apk", r));
-                    if (r.Success) _log.Info($"APK ok {p.Package} ({r.Detail})");
-                    else { _log.Warning($"APK fail {p.Package}: {r.Detail}"); pkgOk = false; }
-                }
-
-                if (pkgOk && ShouldRun("internal", DoInternal && p.MigrateInternal))
-                {
-                    var policy = metadata.BackupPolicy;
-                    if (policy != BackupPolicyStatus.Allowed && !ForceDataForNoBackup)
-                    {
-                        var detail = policy == BackupPolicyStatus.Unknown
-                            ? "skipped: allowBackup unknown (probe failed)"
-                            : "skipped: allowBackup=false";
-                        _log.Warning($"data skip {p.Package}: {detail} (toggle 'Force-migrate no-backup apps' to override)");
-                        UpsertLeg(legs, new MigrationLegReceipt
-                        {
-                            Leg = "internal",
-                            Success = true,
-                            Status = "skipped",
-                            Detail = detail,
-                        });
-                    }
-                    else
-                    {
-                        var r = await _mig.TransferInternalDataAsync(phoneSerial, emuSerial, p.Package, ct);
-                        UpsertLeg(legs, CreateLeg(phoneSerial, emuSerial, p.Package, "internal", r));
-                        if (r.Success) _log.Info($"data ok {p.Package} ({r.SizeBytes / 1024 / 1024} MB, {r.Detail})");
-                        else { _log.Warning($"data fail {p.Package}: {r.Detail}"); pkgOk = false; }
-                    }
-                }
-
-                if (ShouldRun("external", DoExternal && p.MigrateExternal))
-                {
-                    var r = await _mig.TransferExternalDataAsync(phoneSerial, emuSerial, p.Package, ct);
-                    UpsertLeg(legs, CreateLeg(phoneSerial, emuSerial, p.Package, "external", r));
-                    if (r.Success && r.SizeBytes > 0) _log.Info($"ext ok {p.Package} ({r.SizeBytes / 1024 / 1024} MB)");
-                    if (!r.Success) { _log.Warning($"ext fail {p.Package}: {r.Detail}"); pkgOk = false; }
-                }
-                if (ShouldRun("obb", DoObb && p.MigrateObb))
-                {
-                    var r = await _mig.TransferObbAsync(phoneSerial, emuSerial, p.Package, ct);
-                    UpsertLeg(legs, CreateLeg(phoneSerial, emuSerial, p.Package, "obb", r));
-                    if (r.Success && r.SizeBytes > 0) _log.Info($"obb ok {p.Package} ({r.SizeBytes / 1024 / 1024} MB)");
-                    if (!r.Success) { _log.Warning($"obb fail {p.Package}: {r.Detail}"); pkgOk = false; }
-                }
-
-                var packageReceipt = new MigrationPackageReceipt
-                {
-                    Package = p.Package,
-                    VersionName = metadata.VersionName ?? existing?.VersionName,
-                    VersionCode = metadata.VersionCode ?? existing?.VersionCode,
-                    SignerSha256 = metadata.SignerSha256 ?? existing?.SignerSha256,
-                    BackupPolicy = metadata.BackupPolicy.ToString().ToLowerInvariant(),
-                    MetadataError = metadata.Error ?? existing?.MetadataError,
-                    Success = pkgOk && legs.All(l => l.Success),
-                    Legs = legs,
-                };
-                var existingIndex = packageReceipts.FindIndex(x => x.Package == p.Package);
-                if (existingIndex >= 0) packageReceipts[existingIndex] = packageReceipt;
-                else packageReceipts.Add(packageReceipt);
-
-                TryWriteReceipt(MigrationService.BuildReceipt(
-                    phoneSerial, emuSerial, scopes, packageReceipts, cancelled,
-                    status: "in_progress", receiptId: receiptId));
-            }
-
-            cancelled = cancelled || ct.IsCancellationRequested;
-            finalReceipt = MigrationService.BuildReceipt(
-                phoneSerial, emuSerial, scopes, packageReceipts, cancelled,
-                status: cancelled ? "cancelled" : "completed", receiptId: receiptId);
-            TryWriteReceipt(finalReceipt);
-            Summary = $"{finalReceipt.SuccessCount} ok, {finalReceipt.FailCount} fail, {finalReceipt.TotalBytes / 1024 / 1024} MB" +
-                (cancelled ? "  (cancelled)" : "");
-            _log.Success("Migration " + (cancelled ? "cancelled. " : "finished. ") + Summary);
-            _toast.Show(cancelled ? "Migration cancelled" : "Migration complete", Summary);
-
-            HasFailedReceipt = finalReceipt.FailCount > 0;
-            FailedReceiptText = HasFailedReceipt
-                ? $"{finalReceipt.FailCount} package(s) have failed legs. Use 'Retry failed' to re-run only those legs."
-                : "";
-        }
-        catch (OperationCanceledException)
-        {
-            cancelled = true;
-            finalReceipt = MigrationService.BuildReceipt(
-                phoneSerial, emuSerial, scopes, packageReceipts, cancelled,
-                status: "cancelled", receiptId: receiptId);
-            TryWriteReceipt(finalReceipt);
-            _log.Warning("Migration cancelled by user.");
+            ShowUnfinished(receipt);
+            Summary = $"{receipt.SuccessCount} ok, {receipt.FailCount} not finished, {receipt.TotalBytes / 1024 / 1024} MB" +
+                (receipt.Cancelled ? "  (canceled)" : "");
+            var title = receipt.Status switch
+            {
+                "cancelled" => "Migration canceled",
+                "stopped" => "Migration stopped",
+                _ => "Migration finished",
+            };
+            var text = $"{title}. {Summary}. Receipt: {_mig.ReceiptPath(receipt)}";
+            if (receipt.Cancelled || HasFailedReceipt) _log.Warning(text);
+            else _log.Success(text);
+            _toast.Show(title, Summary);
         }
         catch (Exception ex)
         {
-            finalReceipt = MigrationService.BuildReceipt(
-                phoneSerial, emuSerial, scopes, packageReceipts, cancelled,
-                status: "failed", receiptId: receiptId);
-            TryWriteReceipt(finalReceipt);
             _log.Error("Migration failed: " + ex.Message);
         }
         finally
         {
-            IsBusy = false;
-            StepText = "";
-            ProgressFraction = 0;
             RefreshCache();
-            _cts?.Dispose();
-            _cts = null;
         }
-    }
-
-    private List<string> BuildScopes()
-    {
-        var scopes = new List<string>();
-        if (DoApk) scopes.Add("apk");
-        if (DoInternal) scopes.Add("internal");
-        if (DoExternal) scopes.Add("external");
-        if (DoObb) scopes.Add("obb");
-        return scopes;
     }
 
     private void TryWriteReceipt(MigrationReceipt receipt)
@@ -566,54 +460,6 @@ public sealed partial class MigrateViewModel : ObservableObject
         try { _mig.WriteReceipt(receipt); }
         catch (Exception ex) { _log.Warning("Failed to write migration receipt: " + ex.Message); }
     }
-
-    private static MigrationPackageReceipt CloneReceipt(MigrationPackageReceipt source)
-        => new()
-        {
-            Package = source.Package,
-            VersionName = source.VersionName,
-            VersionCode = source.VersionCode,
-            SignerSha256 = source.SignerSha256,
-            BackupPolicy = source.BackupPolicy,
-            MetadataError = source.MetadataError,
-            Success = source.Success,
-            Legs = source.Legs.Select(l => new MigrationLegReceipt
-            {
-                Leg = l.Leg,
-                Success = l.Success,
-                Status = l.Status,
-                SizeBytes = l.SizeBytes,
-                Detail = l.Detail,
-                Sha256 = l.Sha256,
-                Error = l.Error,
-                RetryCommand = l.RetryCommand,
-            }).ToList(),
-        };
-
-    private static void UpsertLeg(List<MigrationLegReceipt> legs, MigrationLegReceipt replacement)
-    {
-        var index = legs.FindIndex(l => string.Equals(l.Leg, replacement.Leg, StringComparison.OrdinalIgnoreCase));
-        if (index >= 0) legs[index] = replacement;
-        else legs.Add(replacement);
-    }
-
-    private static MigrationLegReceipt CreateLeg(
-        string sourceSerial,
-        string targetSerial,
-        string package,
-        string leg,
-        TransferResult result)
-        => new()
-        {
-            Leg = leg,
-            Success = result.Success,
-            Status = result.Success ? "success" : "failed",
-            SizeBytes = result.SizeBytes,
-            Detail = result.Detail,
-            Sha256 = result.Sha256,
-            Error = result.Success ? null : result.Detail,
-            RetryCommand = result.Success ? null : MigrationService.BuildRetryCommand(sourceSerial, targetSerial, package, leg),
-        };
 
     [RelayCommand]
     private void Cancel()

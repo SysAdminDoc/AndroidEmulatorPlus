@@ -66,14 +66,17 @@ public sealed class BundleInstallerService
             {
                 if (string.IsNullOrEmpty(extracted.ObbPackage))
                 {
-                    _log.Warning($"{extracted.ObbFiles.Count} OBB(s) found but the bundle didn't declare a package name. Skipping OBB push.");
+                    _log.Error($"The app was installed, but its {extracted.ObbFiles.Count} OBB file(s) weren't: the bundle doesn't say which app they belong to.");
+                    return false;
                 }
                 else
                 {
-                    int okObb = 0;
-                    foreach (var obb in extracted.ObbFiles)
-                        if (await _apps.PushObbAsync(serial, extracted.ObbPackage, obb)) okObb++;
-                    _log.Info($"OBB push: {okObb}/{extracted.ObbFiles.Count} ok.");
+                    if (await _apps.InstallObbsAsync(serial, extracted.ObbPackage, extracted) is { } problem)
+                    {
+                        _log.Error($"The app was installed, but its {extracted.ObbFiles.Count} OBB file(s) weren't: {problem}");
+                        return false;
+                    }
+                    _log.Info($"{extracted.ObbFiles.Count} OBB file(s) copied.");
                 }
             }
             return true;
@@ -108,14 +111,13 @@ public sealed class BundleInstallerService
             var apkPaths = new List<string> { path };
             if (ext is ".apks" or ".xapk" or ".apkm")
             {
-                if (!AppService.TryValidateZipForExtraction(path, out var zipDetail))
+                tempDir = Path.Combine(Path.GetTempPath(), $"aep-verify-{System.Guid.NewGuid():N}");
+                try { SafeArchive.ExtractZip(path, tempDir); }
+                catch (ArchiveRejectedException ex)
                 {
-                    _log.Error($"Bundle rejected before extraction: {zipDetail}");
+                    _log.Error($"{Path.GetFileName(path)}: {ex.Message}");
                     return false;
                 }
-                tempDir = Path.Combine(Path.GetTempPath(), $"aep-verify-{System.Guid.NewGuid():N}");
-                Directory.CreateDirectory(tempDir);
-                System.IO.Compression.ZipFile.ExtractToDirectory(path, tempDir);
                 apkPaths = AppService.OrderBaseFirst(
                     Directory.EnumerateFiles(tempDir, "*.apk", SearchOption.AllDirectories));
                 if (apkPaths.Count == 0)

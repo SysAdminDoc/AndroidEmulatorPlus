@@ -3,11 +3,11 @@ using Windows.UI.Notifications;
 
 namespace AndroidEmulatorPlus.Services;
 
-public sealed class ToastService
+public class ToastService
 {
     private const string AppId = "AndroidEmulatorPlus";
 
-    public void Show(string title, string body)
+    public virtual void Show(string title, string body)
     {
         try
         {

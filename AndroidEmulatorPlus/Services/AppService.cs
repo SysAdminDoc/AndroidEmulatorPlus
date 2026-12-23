@@ -1,6 +1,6 @@
 using System.IO;
-using System.IO.Compression;
 using System.Formats.Tar;
+using System.IO.Compression;
 using AndroidEmulatorPlus.Helpers;
 using AndroidEmulatorPlus.Models;
 
@@ -8,11 +8,6 @@ namespace AndroidEmulatorPlus.Services;
 
 public sealed class AppService
 {
-    private const int DefaultZipMaxEntries = 20_000;
-    private const long DefaultZipMaxEntryUncompressedBytes = 8L * 1024 * 1024 * 1024;
-    private const long DefaultZipMaxTotalUncompressedBytes = 32L * 1024 * 1024 * 1024;
-    private const double DefaultZipMaxCompressionRatio = 1_000d;
-
     private readonly AdbService _adb;
     private readonly LogService _log;
 
@@ -41,22 +36,11 @@ public sealed class AppService
     /// </summary>
     public BundleExtractResult ExtractBundle(string archivePath)
     {
-        if (!TryValidateZipForExtraction(archivePath, out var zipDetail))
-            throw new InvalidOperationException(
-                $"Bundle archive rejected before extraction: {zipDetail}");
-
-        Directory.CreateDirectory(BundleStagingRoot);
         var work = Path.Combine(BundleStagingRoot, Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(work);
-        try
+        try { SafeArchive.ExtractZip(archivePath, work); }
+        catch (ArchiveRejectedException ex)
         {
-            ZipFile.ExtractToDirectory(archivePath, work);
-        }
-        catch (Exception ex)
-        {
-            try { Directory.Delete(work, true); } catch { }
-            throw new InvalidOperationException(
-                $"Failed to extract {Path.GetFileName(archivePath)}: {ex.Message}", ex);
+            throw new InvalidOperationException($"{Path.GetFileName(archivePath)}: {ex.Message}", ex);
         }
 
         // C-02 ordering: the base APK must come first to `adb install-multiple`. The
@@ -153,19 +137,40 @@ public sealed class AppService
         return null;
     }
 
-    /// <summary>Pushes a single OBB into <c>/sdcard/Android/obb/&lt;pkg&gt;/&lt;name&gt;</c>.</summary>
-    public async Task<bool> PushObbAsync(string serial, string pkg, string localObb, CancellationToken ct = default)
+    /// <summary>
+    /// Puts a bundle's OBBs into <c>/sdcard/Android/obb/&lt;pkg&gt;</c>, all of them or none. A plain push
+    /// would delete the old OBB before the new one has arrived. Returns what went wrong, or null.
+    /// </summary>
+    public async Task<string?> InstallObbsAsync(string serial, string pkg, BundleExtractResult bundle, CancellationToken ct = default)
     {
-        if (!AdbService.IsSafeAndroidPackageName(pkg))
+        if (!AdbService.IsSafeAndroidPackageName(pkg)) return "invalid package name in bundle metadata";
+        const string root = "/sdcard/Android/obb";
+        var local = Path.Combine(bundle.WorkDir, "aep-obb.tar");
+        var remote = $"/sdcard/aep-obb-{pkg}.tar";
+        try
         {
-            _log.Error("OBB push skipped: invalid package name in bundle metadata.");
-            return false;
+            // Not Gnu: .NET puts the access time where Android's tar looks for the start of the path.
+            await using var writer = new TarWriter(File.Create(local), TarEntryFormat.Pax);
+            foreach (var obb in bundle.ObbFiles)
+                await writer.WriteEntryAsync(obb, $"{pkg}/{Path.GetFileName(obb)}", ct);
         }
-        var remoteDir = $"/sdcard/Android/obb/{pkg}";
-        await _adb.ShellAsync(serial, $"mkdir -p {AdbService.ShellQuote(remoteDir)}", ct);
-        var remote = $"{remoteDir}/{Path.GetFileName(localObb)}";
-        var r = await _adb.PushAsync(serial, localObb, remote, ct);
-        return r.Success;
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return "they couldn't be packed on this PC: " + ex.Message;
+        }
+        var inspection = await Task.Run(() => SafeArchive.InspectTar(local, pkg), ct);
+        if (!inspection.Ok) return inspection.Detail;
+        try
+        {
+            var push = await _adb.PushAsync(serial, local, remote, ct);
+            if (!push.Success) return "push failed: " + push.Combined.Trim();
+            var restore = await _adb.ShellAsync(serial, DeviceRestore.BuildScript(root, pkg, remote, inspection, uid: null), ct);
+            return DeviceRestore.ErrorFrom(restore, root, pkg);
+        }
+        finally
+        {
+            try { await _adb.ShellAsync(serial, $"rm -f {AdbService.ShellQuote(remote)}", CancellationToken.None); } catch { }
+        }
     }
 
     /// <summary>
@@ -254,12 +259,28 @@ public sealed class AppService
         var remoteTar = $"/sdcard/aep-export-{pkg}.tar";
         try
         {
+            // A restore that was cut off leaves half the data in hidden folders. Put that right before copying it.
+            var repair = await _adb.RootShellAsync(serial, DeviceRestore.BuildRepairScript("/data/data", pkg), ct);
+            if (DeviceRestore.ErrorFrom(repair, "/data/data", pkg) is { } problem)
+            {
+                _log.Error($"Export of {pkg} stopped: {problem}");
+                return false;
+            }
+            // Older Androids' tar doesn't know --exclude. The check below catches what it would have left out.
+            string name = AdbService.ShellQuote(pkg), target = AdbService.ShellQuote(remoteTar);
             var tar = await _adb.RootShellAsync(serial,
-                $"cd /data/data && tar -cf {AdbService.ShellQuote(remoteTar)} {AdbService.ShellQuote(pkg)} && chmod 666 {AdbService.ShellQuote(remoteTar)}", ct);
+                $"cd /data/data && {{ tar --exclude={AdbService.ShellQuote(pkg + "/lib")} --exclude={AdbService.ShellQuote(pkg + "/.aep-*")} -cf {target} {name} 2>/dev/null"
+                + $" || tar -cf {target} {name}; }} && chmod 666 {target}", ct);
             if (!tar.Success) { _log.Error("export tar failed: " + tar.Combined.Trim()); return false; }
             var localTar = Path.Combine(staging, $"{pkg}.tar");
             var pull = await _adb.PullAsync(serial, remoteTar, localTar, ct);
             if (!pull.Success || !File.Exists(localTar)) { _log.Error("export pull failed."); return false; }
+            var inspection = await Task.Run(() => SafeArchive.InspectTar(localTar, pkg), ct);
+            if (!inspection.Ok)
+            {
+                _log.Error($"Export of {pkg} stopped, because it couldn't be imported again: {inspection.Detail}");
+                return false;
+            }
 
             // Sidecar metadata so Import can restore against a different UID.
             var uidR = await _adb.RootShellAsync(serial, $"stat -c %u {AdbService.ShellQuote($"/data/data/{pkg}")}", ct);
@@ -269,8 +290,20 @@ public sealed class AppService
                 """;
             File.WriteAllText(Path.Combine(staging, "metadata.json"), meta);
 
-            try { if (File.Exists(destZip)) File.Delete(destZip); } catch { }
-            ZipFile.CreateFromDirectory(staging, destZip);
+            var partial = destZip + ".partial";
+            try
+            {
+                File.Delete(partial);
+                ZipFile.CreateFromDirectory(staging, partial);
+                var zip = SafeArchive.InspectZip(partial, ArchiveLimits.AppData);
+                if (!zip.Ok)
+                {
+                    _log.Error($"Export of {pkg} stopped, because it couldn't be imported again: {zip.Detail}");
+                    return false;
+                }
+                File.Move(partial, destZip, overwrite: true);
+            }
+            finally { File.Delete(partial); }
             _log.Success($"Exported {pkg} → {destZip} ({new FileInfo(destZip).Length / 1024 / 1024} MB).");
             return true;
         }
@@ -294,14 +327,12 @@ public sealed class AppService
         string? remoteTar = null;
         try
         {
-            if (!TryValidateZipForExtraction(zipPath, out var zipDetail))
+            try { SafeArchive.ExtractZip(zipPath, staging, ArchiveLimits.AppData, ct: ct); }
+            catch (ArchiveRejectedException ex)
             {
-                _log.Error("Import zip rejected before extraction: " + zipDetail);
+                _log.Error("Import: " + ex.Message);
                 return false;
             }
-
-            Directory.CreateDirectory(staging);
-            ZipFile.ExtractToDirectory(zipPath, staging);
             var metaPath = Path.Combine(staging, "metadata.json");
             if (!File.Exists(metaPath)) { _log.Error("Import: metadata.json missing in zip."); return false; }
             using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(metaPath));
@@ -313,9 +344,10 @@ public sealed class AppService
             if (tars.Count == 0) { _log.Error("Import: no tar inside zip."); return false; }
             if (tars.Count > 1) { _log.Error("Import: expected exactly one tar inside zip."); return false; }
             var tar = tars[0];
-            if (!TryValidateDataTarForImport(tar, pkg, out var tarDetail))
+            var inspection = await Task.Run(() => SafeArchive.InspectTar(tar, pkg), ct);
+            if (!inspection.Ok)
             {
-                _log.Error("Import: unsafe tar archive: " + tarDetail);
+                _log.Error("Import: unsafe tar archive: " + inspection.Detail);
                 return false;
             }
 
@@ -331,12 +363,11 @@ public sealed class AppService
                 return false;
             }
 
-            var ex = await _adb.RootShellAsync(serial,
-                $"cd /data/data && tar -xf {AdbService.ShellQuote(remoteTar)} && chown -R {uid}:{uid} {AdbService.ShellQuote($"/data/data/{pkg}")} && restorecon -R {AdbService.ShellQuote($"/data/data/{pkg}")} && echo OK", ct);
-            await _adb.RootShellAsync(serial, $"rm -f {AdbService.ShellQuote(remoteTar)}", ct);
-            if (!ex.Combined.Contains("OK"))
+            var restore = await _adb.RootShellAsync(serial,
+                DeviceRestore.BuildScript("/data/data", pkg, remoteTar, inspection, uid), ct);
+            if (DeviceRestore.ErrorFrom(restore, "/data/data", pkg) is { } error)
             {
-                _log.Error("Import extract failed: " + ex.Combined.Trim());
+                _log.Error("Import: " + error);
                 return false;
             }
             _log.Success($"Imported {pkg} (uid {uid}).");
@@ -351,197 +382,5 @@ public sealed class AppService
             }
             try { Directory.Delete(staging, true); } catch { }
         }
-    }
-
-    public static bool TryValidateZipForExtraction(
-        string zipPath,
-        out string detail,
-        int maxEntries = DefaultZipMaxEntries,
-        long maxEntryUncompressedBytes = DefaultZipMaxEntryUncompressedBytes,
-        long maxTotalUncompressedBytes = DefaultZipMaxTotalUncompressedBytes,
-        double maxCompressionRatio = DefaultZipMaxCompressionRatio)
-    {
-        if (maxEntries <= 0)
-        {
-            detail = "entry limit must be positive";
-            return false;
-        }
-
-        if (maxEntryUncompressedBytes <= 0 || maxTotalUncompressedBytes <= 0)
-        {
-            detail = "size limits must be positive";
-            return false;
-        }
-
-        try
-        {
-            using var zip = ZipFile.OpenRead(zipPath);
-            if (zip.Entries.Count == 0)
-            {
-                detail = "archive is empty";
-                return false;
-            }
-
-            if (zip.Entries.Count > maxEntries)
-            {
-                detail = $"archive has too many entries ({zip.Entries.Count} > {maxEntries})";
-                return false;
-            }
-
-            long totalUncompressed = 0;
-            foreach (var entry in zip.Entries)
-            {
-                var name = NormalizeZipEntryName(entry.FullName);
-                if (string.IsNullOrWhiteSpace(name))
-                {
-                    detail = "empty entry name";
-                    return false;
-                }
-
-                if (name.StartsWith("/", StringComparison.Ordinal)
-                    || name.Contains('\0')
-                    || Path.IsPathRooted(name))
-                {
-                    detail = $"absolute or invalid path '{entry.FullName}'";
-                    return false;
-                }
-
-                var parts = name.Split('/', StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Any(static part => part == ".."))
-                {
-                    detail = $"path traversal entry '{entry.FullName}'";
-                    return false;
-                }
-
-                if (entry.Length < 0 || entry.CompressedLength < 0)
-                {
-                    detail = $"invalid size metadata for '{entry.FullName}'";
-                    return false;
-                }
-
-                if (entry.Length > maxEntryUncompressedBytes)
-                {
-                    detail = $"entry '{entry.FullName}' is too large";
-                    return false;
-                }
-
-                if (entry.Length > 0 && entry.CompressedLength == 0)
-                {
-                    detail = $"entry '{entry.FullName}' has impossible compression metadata";
-                    return false;
-                }
-
-                if (entry.Length > 1024 * 1024
-                    && entry.CompressedLength > 0
-                    && entry.Length / (double)entry.CompressedLength > maxCompressionRatio)
-                {
-                    detail = $"entry '{entry.FullName}' compression ratio is too high";
-                    return false;
-                }
-
-                try
-                {
-                    checked { totalUncompressed += entry.Length; }
-                }
-                catch (OverflowException)
-                {
-                    detail = "archive uncompressed size overflows limits";
-                    return false;
-                }
-
-                if (totalUncompressed > maxTotalUncompressedBytes)
-                {
-                    detail = "archive uncompressed size exceeds limit";
-                    return false;
-                }
-            }
-
-            detail = "ok";
-            return true;
-        }
-        catch (Exception ex)
-        {
-            detail = ex.Message;
-            return false;
-        }
-    }
-
-    public static bool TryValidateDataTarForImport(string tarPath, string pkg, out string detail)
-    {
-        if (!AdbService.IsSafeAndroidPackageName(pkg))
-        {
-            detail = "invalid package name";
-            return false;
-        }
-
-        try
-        {
-            using var fs = File.OpenRead(tarPath);
-            using var reader = new TarReader(fs, leaveOpen: false);
-            var sawEntry = false;
-            TarEntry? entry;
-            while ((entry = reader.GetNextEntry(copyData: false)) is not null)
-            {
-                sawEntry = true;
-                var name = NormalizeTarEntryName(entry.Name);
-                if (string.IsNullOrWhiteSpace(name))
-                {
-                    detail = "empty entry name";
-                    return false;
-                }
-                if (name.StartsWith("/", StringComparison.Ordinal) || name.Contains('\0'))
-                {
-                    detail = $"absolute or invalid path '{entry.Name}'";
-                    return false;
-                }
-
-                var parts = name.Split('/', StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Any(static part => part == ".."))
-                {
-                    detail = $"path traversal entry '{entry.Name}'";
-                    return false;
-                }
-                if (!name.Equals(pkg, StringComparison.Ordinal)
-                    && !name.StartsWith(pkg + "/", StringComparison.Ordinal))
-                {
-                    detail = $"entry '{entry.Name}' is outside package '{pkg}'";
-                    return false;
-                }
-
-                if (entry.EntryType is TarEntryType.SymbolicLink
-                    or TarEntryType.HardLink
-                    or TarEntryType.CharacterDevice
-                    or TarEntryType.BlockDevice
-                    or TarEntryType.Fifo)
-                {
-                    detail = $"unsupported unsafe entry type {entry.EntryType} at '{entry.Name}'";
-                    return false;
-                }
-            }
-
-            detail = sawEntry ? "ok" : "tar is empty";
-            return sawEntry;
-        }
-        catch (Exception ex)
-        {
-            detail = ex.Message;
-            return false;
-        }
-    }
-
-    private static string NormalizeTarEntryName(string name)
-    {
-        var normalized = name.Replace('\\', '/').Trim();
-        while (normalized.StartsWith("./", StringComparison.Ordinal))
-            normalized = normalized[2..];
-        return normalized.TrimEnd('/');
-    }
-
-    private static string NormalizeZipEntryName(string name)
-    {
-        var normalized = name.Replace('\\', '/').Trim();
-        while (normalized.StartsWith("./", StringComparison.Ordinal))
-            normalized = normalized[2..];
-        return normalized;
     }
 }

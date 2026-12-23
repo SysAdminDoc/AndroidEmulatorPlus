@@ -16,6 +16,8 @@ public sealed class SdkLocator
     public string? Aapt2Exe { get; private set; }
 
     private readonly SettingsService? _settings;
+    private readonly string? _fixedRoot;
+    private readonly string? _fixedAvdHome;
 
     public SdkLocator() { Refresh(); }
 
@@ -29,11 +31,19 @@ public sealed class SdkLocator
         Refresh();
     }
 
+    /// <summary>Uses exactly these two folders instead of searching for them.</summary>
+    public SdkLocator(string sdkRoot, string avdHome)
+    {
+        _fixedRoot = sdkRoot;
+        _fixedAvdHome = avdHome;
+        Refresh();
+    }
+
     public bool IsReady => SdkRoot is not null && File.Exists(EmulatorExe) && File.Exists(AdbExe);
 
     public void Refresh()
     {
-        SdkRoot = FindSdkRoot(_settings);
+        SdkRoot = _fixedRoot ?? FindSdkRoot(_settings);
         AdbExe = FindFile(
             Environment.ExpandEnvironmentVariables(@"%LOCALAPPDATA%\Microsoft\WinGet\Packages\Google.PlatformTools_Microsoft.Winget.Source_8wekyb3d8bbwe\platform-tools\adb.exe"),
             SdkRoot is null ? null : Path.Combine(SdkRoot, "platform-tools", "adb.exe"));
@@ -76,7 +86,7 @@ public sealed class SdkLocator
             }
         }
 
-        AvdHome = Path.Combine(
+        AvdHome = _fixedAvdHome ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             ".android", "avd");
     }

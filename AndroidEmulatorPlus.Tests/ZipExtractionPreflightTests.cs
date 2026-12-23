@@ -9,12 +9,13 @@ namespace AndroidEmulatorPlus.Tests;
 public class ZipExtractionPreflightTests
 {
     [Fact]
-    public void TryValidateZipForExtraction_accepts_safe_bundle_archive()
+    public void InspectZip_accepts_safe_bundle_archive()
     {
         var zip = WriteZip(("base.apk", "apk"), ("manifest.json", """{"package_name":"com.example.app"}"""));
         try
         {
-            Assert.True(AppService.TryValidateZipForExtraction(zip, out var detail), detail);
+            var result = SafeArchive.InspectZip(zip);
+            Assert.True(result.Ok, result.Detail);
         }
         finally { File.Delete(zip); }
     }
@@ -24,49 +25,53 @@ public class ZipExtractionPreflightTests
     [InlineData("/sdcard/evil.apk", "absolute")]
     [InlineData("C:/Temp/evil.apk", "absolute")]
     [InlineData("safe/..\\evil.apk", "traversal")]
-    public void TryValidateZipForExtraction_rejects_unsafe_paths(string name, string expected)
+    public void InspectZip_rejects_unsafe_paths(string name, string expected)
     {
         var zip = WriteZip((name, "apk"));
         try
         {
-            Assert.False(AppService.TryValidateZipForExtraction(zip, out var detail));
-            Assert.Contains(expected, detail, StringComparison.OrdinalIgnoreCase);
+            var result = SafeArchive.InspectZip(zip);
+            Assert.False(result.Ok);
+            Assert.Contains(expected, result.Detail, StringComparison.OrdinalIgnoreCase);
         }
         finally { File.Delete(zip); }
     }
 
     [Fact]
-    public void TryValidateZipForExtraction_rejects_entry_count_limit()
+    public void InspectZip_rejects_entry_count_limit()
     {
         var zip = WriteZip(("one.apk", "apk"), ("two.apk", "apk"));
         try
         {
-            Assert.False(AppService.TryValidateZipForExtraction(zip, out var detail, maxEntries: 1));
-            Assert.Contains("too many entries", detail, StringComparison.OrdinalIgnoreCase);
+            var result = SafeArchive.InspectZip(zip, new ArchiveLimits(MaxEntries: 1));
+            Assert.False(result.Ok);
+            Assert.Contains("too many entries", result.Detail, StringComparison.OrdinalIgnoreCase);
         }
         finally { File.Delete(zip); }
     }
 
     [Fact]
-    public void TryValidateZipForExtraction_rejects_uncompressed_size_limit()
+    public void InspectZip_rejects_uncompressed_size_limit()
     {
         var zip = WriteZip(("base.apk", "0123456789"));
         try
         {
-            Assert.False(AppService.TryValidateZipForExtraction(zip, out var detail, maxTotalUncompressedBytes: 5));
-            Assert.Contains("size exceeds", detail, StringComparison.OrdinalIgnoreCase);
+            var result = SafeArchive.InspectZip(zip, new ArchiveLimits(MaxTotalBytes: 5));
+            Assert.False(result.Ok);
+            Assert.Contains("size exceeds", result.Detail, StringComparison.OrdinalIgnoreCase);
         }
         finally { File.Delete(zip); }
     }
 
     [Fact]
-    public void TryValidateZipForExtraction_rejects_extreme_compression_ratio()
+    public void InspectZip_rejects_extreme_compression_ratio()
     {
         var zip = WriteZip(("base.apk", new string('A', 2 * 1024 * 1024)));
         try
         {
-            Assert.False(AppService.TryValidateZipForExtraction(zip, out var detail, maxCompressionRatio: 2));
-            Assert.Contains("compression ratio", detail, StringComparison.OrdinalIgnoreCase);
+            var result = SafeArchive.InspectZip(zip, new ArchiveLimits(MaxCompressionRatio: 2));
+            Assert.False(result.Ok);
+            Assert.Contains("compression ratio", result.Detail, StringComparison.OrdinalIgnoreCase);
         }
         finally { File.Delete(zip); }
     }

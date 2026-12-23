@@ -21,6 +21,44 @@ All notable changes to this project will be documented here. Format follows [Kee
   instead of carrying on to the next app.
 - Launching an emulator or scrcpy works again. Builds made from `main` since
   August 11 failed on every launch.
+- Every ZIP and TAR the app opens now goes through the same checks: no paths
+  outside the target folder, no links, no duplicate or clashing names, and limits
+  on size and free space. Bundles, Magisk modules, app data and the command-line
+  tools are unpacked to one side first, so a bad archive leaves nothing behind.
+- Restoring app data puts the old data back when any step fails, and a restore
+  that was cut off is undone or finished by the next one. Before, a failure
+  partway could leave an app with half of its data.
+- Installing the command-line tools keeps the old ones until the new ones are in
+  place.
+- A migration receipt now lists every part you asked for, including the ones a
+  cancel, a failed APK or an unplugged phone kept from starting. "Retry failed"
+  copies exactly those, and only between the same phone and emulator.
+- External data and OBBs are no longer reported as "nothing to copy" when the
+  phone couldn't be read.
+- Apps whose backup setting couldn't be read now show "Backup unknown" and count
+  as not copied, where they used to say "No backup" and count as done.
+- "Validate restored" checks the emulator the migration went to and reports apps
+  that open and then crash.
+- The dry run follows each app's own checkboxes, checks free space on the phone
+  too, and says when a size couldn't be read.
+- Every part of the phone's shared storage is now checked before it's called
+  empty, and a locked phone is reported as locked. Unlock it and choose "Retry
+  failed".
+- "Retry failed" is offered again after the app restarts, and Cancel works from
+  the first moment of a migration, a retry, a dry run or a validation.
+- Bundle OBB files are put in place all at once or not at all. A copy that fails
+  is reported, and so is a bundle that doesn't say which app its OBBs belong to.
+- An app data export is checked before it replaces your last one. Exports that
+  are very large or mostly empty can be imported again.
+- Migrating the data of a 32-bit app no longer fails on its `lib` link.
+- "OBB game data" on the Migrate tab copies the OBBs of every checked app. Before,
+  each app's own OBB box had to be checked too, or nothing was copied.
+- A migration stops when the phone or the emulator disconnects, and says which
+  one it was. "Retry failed" picks up the rest.
+- The command in a migration receipt marks that part as done once it has worked.
+  It needs `--force-no-backup` for an app that opts out of backups.
+- Files an app wrote after a copy of its shared storage was cut off are kept when
+  the older files are put back.
 
 ## [0.2.8] — 2026-08-11
 

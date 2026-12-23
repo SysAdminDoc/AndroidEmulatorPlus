@@ -26,7 +26,7 @@ public class AdbService
     public Task<ProcessResult> RawAsync(IEnumerable<string> args, CancellationToken ct = default)
         => ProcessRunner.RunAsync(_sdk.AdbRequired, args, extraEnv: NoPathConv, ct: ct);
 
-    public async Task<List<Device>> ListDevicesAsync(CancellationToken ct = default)
+    public virtual async Task<List<Device>> ListDevicesAsync(CancellationToken ct = default)
     {
         var result = await RawAsync(new[] { "devices", "-l" }, ct);
         var list = new List<Device>();
@@ -168,7 +168,7 @@ public class AdbService
             new[] { "-s", serial, "push", local, remote },
             extraEnv: NoPathConv, ct: ct);
 
-    public Task<ProcessResult> InstallAsync(string serial, IEnumerable<string> apkPaths, CancellationToken ct = default)
+    public virtual Task<ProcessResult> InstallAsync(string serial, IEnumerable<string> apkPaths, CancellationToken ct = default)
     {
         var apks = apkPaths.ToList();
         var args = new List<string> { "-s", serial };
@@ -235,14 +235,25 @@ public class AdbService
 
     /// <summary>
     /// Returns the on-device data directory size for <paramref name="pkg"/>, in bytes.
-    /// Uses <c>du -sb /data/data/&lt;pkg&gt;</c> which requires root. Returns 0 on failure.
+    /// Requires root. Returns 0 on failure.
     /// </summary>
     public async Task<long> DataSizeAsync(string serial, string pkg, CancellationToken ct = default)
     {
         if (!IsSafeAndroidPackageName(pkg)) return 0;
-        var r = await RootShellAsync(serial, $"du -sb {ShellQuote($"/data/data/{pkg}")} 2>/dev/null | awk '{{print $1}}'", ct);
-        if (!r.Success) return 0;
-        return long.TryParse(r.StdOut.Trim(), out var n) ? n : 0;
+        return await DirectorySizeAsync(serial, "/data/data", pkg, ct) ?? 0;
+    }
+
+    /// <summary>Bytes in <paramref name="parent"/>/<paramref name="child"/>: 0 when only the child is missing, null when it can't be read.</summary>
+    public async Task<long?> DirectorySizeAsync(string serial, string parent, string child, CancellationToken ct = default)
+    {
+        // Older toybox has no -b, so fall back to kilobytes.
+        var path = ShellQuote($"{parent}/{child}");
+        var r = await RootShellAsync(serial,
+            $"if [ -d {path} ]; then n=$(du -sb {path} 2>/dev/null); " +
+            $"if [ -n \"$n\" ]; then echo \"$n\"; else du -sk {path} 2>/dev/null | sed 's/^[0-9]*/&k/'; fi; " +
+            $"elif [ -d {ShellQuote(parent)} ]; then echo 0; fi", ct);
+        var m = System.Text.RegularExpressions.Regex.Match(r.StdOut, @"^\s*(\d+)(k?)\b");
+        return m.Success ? long.Parse(m.Groups[1].Value) * (m.Groups[2].Length > 0 ? 1024 : 1) : null;
     }
 
     public async Task<List<string>> PackagePathsAsync(string serial, string pkg, CancellationToken ct = default)
@@ -341,7 +352,7 @@ public class AdbService
                 var v = r.StdOut.Trim();
                 if (!string.IsNullOrEmpty(v)) return v;
             }
-            catch { }
+            catch when (!ct.IsCancellationRequested) { }
         }
         return null;
     }
