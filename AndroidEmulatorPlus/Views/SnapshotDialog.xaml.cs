@@ -21,6 +21,7 @@ public partial class SnapshotDialog : Window
         HeaderText.Text = $"Snapshots for '{avdName}'";
         Refresh();
         UpdateStatus();
+        SetBusy(false);
     }
 
     private void Refresh()
@@ -30,15 +31,14 @@ public partial class SnapshotDialog : Window
 
     private void UpdateStatus()
     {
-        if (_serial is null) StatusText.Text = "AVD is not running — Save/Load disabled.";
+        if (_serial is null) StatusText.Text = "Save and Load need this AVD to be running.";
         else StatusText.Text = $"Connected via {_serial}.";
     }
 
     private void SetBusy(bool busy)
     {
         _busy = busy;
-        SaveBtn.IsEnabled = !busy;
-        LoadBtn.IsEnabled = !busy;
+        SaveBtn.IsEnabled = LoadBtn.IsEnabled = !busy && _serial is not null;
         DeleteBtn.IsEnabled = !busy;
     }
 
@@ -46,22 +46,21 @@ public partial class SnapshotDialog : Window
 
     private async Task SaveAsync()
     {
-        if (_busy) return;
-        if (_serial is null) { StatusText.Text = "Launch the AVD first."; return; }
+        if (_busy || _serial is null) return;
         var name = (SaveNameBox.Text ?? "").Trim();
         if (string.IsNullOrEmpty(name)) { StatusText.Text = "Enter a snapshot name."; return; }
         if (!SnapshotService.IsSafeSnapshotName(name))
         {
-            StatusText.Text = "Snapshot names may contain only letters, digits, spaces, '.', '_' and '-'.";
+            StatusText.Text = "Snapshot names can have letters, digits, spaces, '.', '_' and '-', and can't start or end with a dot.";
             return;
         }
         SetBusy(true);
         StatusText.Text = $"Saving snapshot '{name}'…";
         try
         {
-            var ok = await _svc.SaveAsync(_serial, name);
-            StatusText.Text = ok ? $"Snapshot '{name}' saved." : "Save failed - see log.";
-            if (ok) Refresh();
+            var problem = await _svc.SaveAsync(_avdName, _serial, name);
+            StatusText.Text = problem is null ? $"Snapshot '{name}' saved." : $"'{name}' wasn't saved. {problem}";
+            Refresh();
         }
         finally { SetBusy(false); }
     }
@@ -70,15 +69,14 @@ public partial class SnapshotDialog : Window
 
     private async Task LoadAsync()
     {
-        if (_busy) return;
-        if (_serial is null) { StatusText.Text = "Launch the AVD first."; return; }
+        if (_busy || _serial is null) return;
         if (List.SelectedItem is not Snapshot snap) { StatusText.Text = "Select a snapshot first."; return; }
         SetBusy(true);
         StatusText.Text = $"Loading '{snap.Name}'…";
         try
         {
-            var ok = await _svc.LoadAsync(_serial, snap.Name);
-            StatusText.Text = ok ? $"Loaded '{snap.Name}'." : "Load failed - see log.";
+            var problem = await _svc.LoadAsync(_serial, snap.Name);
+            StatusText.Text = problem is null ? $"Loaded '{snap.Name}'." : $"'{snap.Name}' wasn't loaded. {problem}";
         }
         finally { SetBusy(false); }
     }
@@ -94,7 +92,8 @@ public partial class SnapshotDialog : Window
             detail: $"Folder: {snap.Folder}\nSize:   {snap.SizeBytes / 1024 / 1024} MB",
             confirmButtonText: "Delete snapshot");
         if (!ok) return;
-        if (_svc.Delete(_avdName, snap.Name)) Refresh();
+        StatusText.Text = _svc.Delete(_avdName, snap.Name) ? $"'{snap.Name}' deleted." : $"'{snap.Name}' couldn't be deleted.";
+        Refresh();
     }
 
     private void Close_Click(object sender, RoutedEventArgs e) => Close();

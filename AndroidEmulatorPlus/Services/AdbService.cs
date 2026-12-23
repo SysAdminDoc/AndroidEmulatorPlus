@@ -342,7 +342,10 @@ public class AdbService
         return System.IO.File.Exists(destPath);
     }
 
-    /// <summary>Sends a command to an emulator's console. That works while adb still lists the emulator as offline.</summary>
+    /// <summary>
+    /// Sends a command to an emulator's console. That works while adb still lists the emulator as offline. The result
+    /// only says whether the command got there. <see cref="ConsoleReply"/> reads what came back.
+    /// </summary>
     public virtual Task<ProcessResult> EmuAsync(string serial, IReadOnlyList<string> command, CancellationToken ct = default)
         => ProcessRunner.RunAsync(_sdk.AdbRequired, ["-s", serial, "emu", .. command], extraEnv: NoPathConv, ct: ct);
 
@@ -408,7 +411,7 @@ public class AdbService
         }
         // adb may hold on until the emulator has saved its state and is gone. By then it has been told.
         using var told = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        try { return (await EmuKillAsync(serial, told.Token)).Success; }
+        try { return await EmuKillAsync(serial, told.Token) is { Success: true } reply && !ConsoleReply.IsRefused(reply); }
         catch (OperationCanceledException) { return true; }
     }
 }

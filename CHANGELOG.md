@@ -152,6 +152,15 @@ All notable changes to this project will be documented here. Format follows [Kee
 - "Select all" on Migrate leaves packages alone that the filter is hiding.
 - Pages name what's wrong with a device: not connected, not chosen yet, not
   allowed to debug, or still offline.
+- The Console page, snapshots and recipes no longer report success when the
+  emulator refused a command. They show the emulator's own message, and an answer
+  without an OK counts as a failure.
+- Saving a snapshot is only reported as done once the new snapshot is in the AVD's
+  folder.
+- A line break in an SMS or console command is refused. It used to start a second
+  command. So are a space or an empty field where a phone number belongs.
+- Sensor values are sent with a decimal point on PCs that use a comma.
+- The Console page gives up after 30 seconds when an emulator doesn't answer.
 
 ## [0.2.8] — 2026-08-11
 

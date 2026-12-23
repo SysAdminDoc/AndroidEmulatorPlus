@@ -157,6 +157,7 @@ public sealed class RecipeService
                     if (string.IsNullOrWhiteSpace(cmd)) return false;
                     var args = ConsoleService.ParseEmuArgs(cmd);
                     var r = await _console.SendAsync(serial, args, ct);
+                    if (!r.Success) _log.Warning(r.Combined.Trim());
                     return r.Success;
                 }
 

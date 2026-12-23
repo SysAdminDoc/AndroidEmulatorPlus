@@ -1,3 +1,4 @@
+using AndroidEmulatorPlus.Helpers;
 using AndroidEmulatorPlus.Services;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -71,71 +72,66 @@ public sealed partial class ConsoleViewModel : ObservableObject
 
     private string? ActiveSerial() => _activeDevices.ResolveOnlineEmulator(_monitor.Current)?.Serial;
 
-    [RelayCommand]
-    private async Task SetGeoAsync()
+    /// <summary>Sends commands one after another, up to the first one the console refuses, and shows what it said.</summary>
+    private async Task SendAsync(string what, params Func<string, CancellationToken, Task<ProcessResult>>[] commands)
     {
-        if (ActiveSerial() is not { } s) { _log.Warning(_activeDevices.ExplainEmulatorSelection(_monitor.Current)); return; }
-        var r = await _console.GeoFixAsync(s, GpsLongitude, GpsLatitude);
-        LastResult = r.Combined.Trim();
-        if (r.Success) _log.Info($"geo fix {GpsLongitude},{GpsLatitude}");
+        if (ActiveSerial() is not { } serial) { _log.Warning(_activeDevices.ExplainEmulatorSelection(_monitor.Current)); return; }
+        using var limit = _lifetime.Link();
+        limit.CancelAfter(TimeSpan.FromSeconds(30));
+        var said = new List<string>();
+        var ok = true;
+        try
+        {
+            foreach (var command in commands)
+            {
+                var reply = await command(serial, limit.Token);
+                said.Add(reply.Combined.Trim());
+                ok = reply.Success;
+                if (!ok) break;
+            }
+        }
+        catch (Exception ex)
+        {
+            if (_lifetime.Stopping.IsCancellationRequested) return;
+            said.Add(ex is OperationCanceledException ? "The emulator didn't answer within 30 seconds." : ex.Message);
+            ok = false;
+        }
+        LastResult = string.Join('\n', said);
+        if (ok) _log.Info(what);
+        else _log.Error($"{what}: {said[^1]}");
     }
 
     [RelayCommand]
-    private async Task SetBatteryAsync()
-    {
-        if (ActiveSerial() is not { } s) { _log.Warning(_activeDevices.ExplainEmulatorSelection(_monitor.Current)); return; }
-        var r1 = await _console.PowerCapacityAsync(s, BatteryPercent);
-        var r2 = await _console.PowerStatusAsync(s, PowerStatus);
-        LastResult = (r1.Combined + "\n" + r2.Combined).Trim();
-        if (r1.Success && r2.Success) _log.Info($"power capacity {BatteryPercent}, status {PowerStatus}");
-    }
+    private Task SetGeoAsync() => SendAsync($"geo fix {GpsLongitude},{GpsLatitude}",
+        (s, ct) => _console.GeoFixAsync(s, GpsLongitude, GpsLatitude, ct));
 
     [RelayCommand]
-    private async Task RingAsync()
-    {
-        if (ActiveSerial() is not { } s) { _log.Warning(_activeDevices.ExplainEmulatorSelection(_monitor.Current)); return; }
-        var r = await _console.GsmCallAsync(s, GsmNumber);
-        LastResult = r.Combined.Trim();
-        if (r.Success) _log.Info($"gsm call {GsmNumber}");
-    }
+    private Task SetBatteryAsync() => SendAsync($"power capacity {BatteryPercent}, status {PowerStatus}",
+        (s, ct) => _console.PowerCapacityAsync(s, BatteryPercent, ct),
+        (s, ct) => _console.PowerStatusAsync(s, PowerStatus, ct));
 
     [RelayCommand]
-    private async Task SendSmsAsync()
-    {
-        if (ActiveSerial() is not { } s) { _log.Warning(_activeDevices.ExplainEmulatorSelection(_monitor.Current)); return; }
-        var r = await _console.SmsSendAsync(s, SmsNumber, SmsBody);
-        LastResult = r.Combined.Trim();
-        if (r.Success) _log.Info($"sms send {SmsNumber}");
-    }
+    private Task RingAsync() => SendAsync($"gsm call {GsmNumber}", (s, ct) => _console.GsmCallAsync(s, GsmNumber, ct));
 
     [RelayCommand]
-    private async Task SetNetworkAsync()
-    {
-        if (ActiveSerial() is not { } s) { _log.Warning(_activeDevices.ExplainEmulatorSelection(_monitor.Current)); return; }
-        var r1 = await _console.NetworkSpeedAsync(s, NetworkSpeed);
-        var r2 = await _console.NetworkDelayAsync(s, NetworkDelay);
-        LastResult = (r1.Combined + "\n" + r2.Combined).Trim();
-        if (r1.Success && r2.Success) _log.Info($"network speed {NetworkSpeed}, delay {NetworkDelay}");
-    }
+    private Task SendSmsAsync() => SendAsync($"sms send {SmsNumber}", (s, ct) => _console.SmsSendAsync(s, SmsNumber, SmsBody, ct));
 
     [RelayCommand]
-    private async Task SetAccelerometerAsync()
-    {
-        if (ActiveSerial() is not { } s) { _log.Warning(_activeDevices.ExplainEmulatorSelection(_monitor.Current)); return; }
-        var r = await _console.SendAsync(s, new[] { "sensor", "set", "acceleration",
-            $"{AccelX:F2}:{AccelY:F2}:{AccelZ:F2}" });
-        LastResult = r.Combined.Trim();
-        if (r.Success) _log.Info($"acceleration {AccelX:F2}:{AccelY:F2}:{AccelZ:F2}");
-    }
+    private Task SetNetworkAsync() => SendAsync($"network speed {NetworkSpeed}, delay {NetworkDelay}",
+        (s, ct) => _console.NetworkSpeedAsync(s, NetworkSpeed, ct),
+        (s, ct) => _console.NetworkDelayAsync(s, NetworkDelay, ct));
 
     [RelayCommand]
-    private async Task SetGyroscopeAsync()
+    private Task SetAccelerometerAsync() => SetSensorAsync("acceleration", AccelX, AccelY, AccelZ);
+
+    [RelayCommand]
+    private Task SetGyroscopeAsync() => SetSensorAsync("gyroscope", GyroX, GyroY, GyroZ);
+
+    private Task SetSensorAsync(string sensor, double x, double y, double z)
     {
-        if (ActiveSerial() is not { } s) { _log.Warning(_activeDevices.ExplainEmulatorSelection(_monitor.Current)); return; }
-        var r = await _console.SendAsync(s, new[] { "sensor", "set", "gyroscope",
-            $"{GyroX:F2}:{GyroY:F2}:{GyroZ:F2}" });
-        LastResult = r.Combined.Trim();
-        if (r.Success) _log.Info($"gyroscope {GyroX:F2}:{GyroY:F2}:{GyroZ:F2}");
+        // The console wants a decimal point, also where Windows writes a comma.
+        var value = FormattableString.Invariant($"{x:F2}:{y:F2}:{z:F2}");
+        return SendAsync($"{sensor} {value}", (s, ct) => _console.SendAsync(s, ["sensor", "set", sensor, value], ct));
     }
 
     [RelayCommand]
@@ -169,13 +165,11 @@ public sealed partial class ConsoleViewModel : ObservableObject
     [RelayCommand]
     private async Task SendFreeFormAsync()
     {
-        if (ActiveSerial() is not { } s) { _log.Warning(_activeDevices.ExplainEmulatorSelection(_monitor.Current)); return; }
         if (string.IsNullOrWhiteSpace(FreeFormArgs)) return;
         IReadOnlyList<string> args;
         try { args = ConsoleService.ParseEmuArgs(FreeFormArgs); }
         catch (FormatException ex) { _log.Warning(ex.Message); return; }
-        var r = await _console.SendAsync(s, args);
-        LastResult = r.Combined.Trim();
+        await SendAsync("Console command", (s, ct) => _console.SendAsync(s, args, ct));
     }
 
     [RelayCommand]

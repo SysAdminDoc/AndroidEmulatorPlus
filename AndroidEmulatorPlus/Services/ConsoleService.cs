@@ -12,27 +12,24 @@ namespace AndroidEmulatorPlus.Services;
 /// </summary>
 public sealed class ConsoleService
 {
-    private readonly SdkLocator _sdk;
-    private readonly LogService _log;
+    private readonly AdbService _adb;
 
-    public ConsoleService(SdkLocator sdk, LogService log)
-    {
-        _sdk = sdk;
-        _log = log;
-    }
+    public ConsoleService(AdbService adb) => _adb = adb;
 
-    private static readonly Dictionary<string, string?> NoPathConv = new()
+    /// <summary>
+    /// Sends a command such as "geo fix -122.084 37.422". The result is a success only when the console said OK.
+    /// Otherwise its text says what the console had against it.
+    /// </summary>
+    public async Task<ProcessResult> SendAsync(string serial, IEnumerable<string> emuArgs, CancellationToken ct = default)
     {
-        ["MSYS_NO_PATHCONV"] = "1",
-        ["MSYS2_ARG_CONV_EXCL"] = "*",
-    };
-
-    /// <summary>Send a free-form `adb emu …` command (e.g. "geo fix -122.084 37.422").</summary>
-    public Task<ProcessResult> SendAsync(string serial, IEnumerable<string> emuArgs, CancellationToken ct = default)
-    {
-        var args = new List<string> { "-s", serial, "emu" };
-        args.AddRange(emuArgs);
-        return ProcessRunner.RunAsync(_sdk.AdbRequired, args, extraEnv: NoPathConv, ct: ct);
+        // adb joins the parts with spaces and ends the line. A line break would start a second command, and a space or
+        // nothing at all in one part would shift the others. Only the last part may be text.
+        var args = emuArgs.ToList();
+        if (args.Any(a => a.Contains('\n') || a.Contains('\r')))
+            return new ProcessResult(-1, "", "The emulator's console takes one line at a time. Remove the line break.");
+        if (args.SkipLast(1).FirstOrDefault(a => a.Length == 0 || a.Contains(' ')) is { } part)
+            return new ProcessResult(-1, "", part.Length == 0 ? "A part of the command is empty." : $"'{part}' can't contain a space.");
+        return ConsoleReply.Check(await _adb.EmuAsync(serial, args, ct));
     }
 
     /// <summary>
