@@ -8,6 +8,10 @@ namespace AndroidEmulatorPlus.Tests;
 
 public class XamlSmokeTests
 {
+    // A bare test process hasn't loaded PresentationCore, and the first XamlReader.Load then can't
+    // resolve Color. The app always has it loaded, so load it here instead of relying on test order.
+    static XamlSmokeTests() => _ = typeof(System.Windows.Media.Color).Assembly.FullName;
+
     private static readonly string ProjectDir = Path.GetFullPath(
         Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..",
             "AndroidEmulatorPlus"));
