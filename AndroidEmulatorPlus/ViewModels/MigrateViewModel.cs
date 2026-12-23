@@ -52,7 +52,10 @@ public sealed partial class MigrateViewModel : ObservableObject
     private readonly AppLifetime _lifetime;
     private CancellationTokenSource? _refreshCts;
     private int _refreshGeneration;
-    private DateTime _lastDeviceRefresh;
+    private bool _refreshOwed;
+    /// <summary>The phone the list came from, and what the user set for each of its packages.</summary>
+    private string? _listedPhone;
+    private Dictionary<string, AndroidApp> _known = [];
 
     public MigrateViewModel(AdbService adb, MigrationService mig, DeviceMonitor monitor, ActiveDeviceContext activeDevices, LogService log, CacheDiagnosticsService cache, ToastService toast, AppLifetime lifetime)
     {
@@ -65,14 +68,8 @@ public sealed partial class MigrateViewModel : ObservableObject
         _log = log;
         _cache = cache;
         _toast = toast;
-        _monitor.Changed += devs =>
-        {
-            var now = DateTime.UtcNow;
-            if ((now - _lastDeviceRefresh).TotalSeconds < 2) return;
-            _lastDeviceRefresh = now;
-            _lifetime.Track(RefreshAsync());
-        };
-        _activeDevices.Changed += () => _lifetime.Track(RefreshAsync());
+        _activeDevices.PhoneChanged += () => _lifetime.Track(RefreshAsync());
+        _activeDevices.EmulatorChanged += () => _lifetime.Track(RefreshAsync());
         // C-11: re-measure when other tabs (Apps Export/Import) touch the cache.
         _cache.Changed += () =>
         {
@@ -105,6 +102,7 @@ public sealed partial class MigrateViewModel : ObservableObject
             IsBusy = false;
             StepText = "";
             ProgressFraction = 0;
+            if (_refreshOwed && !_lifetime.Stopping.IsCancellationRequested) _lifetime.Track(RefreshAsync());
         }
     }
 
@@ -163,9 +161,11 @@ public sealed partial class MigrateViewModel : ObservableObject
     {
         if (IsBusy)
         {
-            _log.Detail("Migration refresh skipped while a transfer is running.");
+            _log.Detail("The Migrate page is refreshed once the running transfer ends.");
+            _refreshOwed = true;
             return;
         }
+        _refreshOwed = false;
 
         var generation = Interlocked.Increment(ref _refreshGeneration);
         try { _refreshCts?.Cancel(); } catch { }
@@ -175,10 +175,12 @@ public sealed partial class MigrateViewModel : ObservableObject
 
         var phone = _activeDevices.ResolveOnlinePhone(_monitor.Current);
         var emu = _activeDevices.ResolveOnlineEmulator(_monitor.Current);
+        // Packages checked on one phone must never be copied from another.
+        if (phone?.Serial != _listedPhone) ShowPackages(phone, []);
 
         try
         {
-            if (phone is null) PhoneStatus = "no phone connected";
+            if (phone is null) PhoneStatus = _activeDevices.ExplainPhoneSelection(_monitor.Current);
             else
             {
                 var rooted = await _adb.IsRootedAsync(phone.Serial, ct);
@@ -186,7 +188,7 @@ public sealed partial class MigrateViewModel : ObservableObject
                 PhoneStatus = $"{phone.Display}{(rooted ? "  rooted" : "  not rooted - data copy unavailable")}";
             }
 
-            if (emu is null) EmuStatus = "no emulator running";
+            if (emu is null) EmuStatus = _activeDevices.ExplainEmulatorSelection(_monitor.Current);
             else
             {
                 var rooted = await _adb.IsRootedAsync(emu.Serial, ct);
@@ -194,19 +196,11 @@ public sealed partial class MigrateViewModel : ObservableObject
                 EmuStatus = $"{emu.Serial}{(rooted ? "  rooted" : "  not rooted - data restore unavailable")}";
             }
 
-            if (phone is null)
-            {
-                Packages.Clear();
-                NotifyPackageListStateChanged();
-                return;
-            }
+            if (phone is null) return;
             var list = await _adb.ListPackagesAsync(phone.Serial, ct: ct);
             if (generation != _refreshGeneration) return;
 
-            Packages.Clear();
-            foreach (var p in list)
-                Packages.Add(new AndroidApp { Package = p, IsSelected = true });
-            NotifyPackageListStateChanged();
+            ShowPackages(phone, list);
 
             // C-05: probe each package's allowBackup flag in the background.
             // Sequential because `pm dump` is comparatively cheap and a thousand
@@ -216,6 +210,23 @@ public sealed partial class MigrateViewModel : ObservableObject
             _lifetime.Track(Task.Run(() => ProbeAllowBackupAsync(phone.Serial, snapshot, generation, ct), ct));
         }
         catch (OperationCanceledException) { }
+    }
+
+    /// <summary>Lists a phone's packages. The ones it had before keep what the user set, also after it was away for a while.</summary>
+    private void ShowPackages(Device? phone, IReadOnlyList<string> packages)
+    {
+        if (phone is not null && phone.Serial != _listedPhone)
+        {
+            _listedPhone = phone.Serial;
+            _known = [];
+        }
+        Packages.Clear();
+        foreach (var p in packages)
+        {
+            if (!_known.TryGetValue(p, out var app)) _known[p] = app = new AndroidApp { Package = p };
+            Packages.Add(app);
+        }
+        NotifyPackageListStateChanged();
     }
 
     private async Task ProbeAllowBackupAsync(string serial, IReadOnlyList<AndroidApp> snapshot, int generation, CancellationToken ct)
@@ -269,7 +280,7 @@ public sealed partial class MigrateViewModel : ObservableObject
     [RelayCommand]
     private void SelectAll()
     {
-        foreach (var p in Packages) p.IsSelected = true;
+        foreach (var p in FilteredPackages) p.IsSelected = true;
     }
 
     [RelayCommand]
@@ -595,6 +606,7 @@ public sealed partial class MigrateViewModel : ObservableObject
         {
             IsBusy = false;
             StepText = "";
+            if (_refreshOwed && !_lifetime.Stopping.IsCancellationRequested) _lifetime.Track(RefreshAsync());
         }
     }
 

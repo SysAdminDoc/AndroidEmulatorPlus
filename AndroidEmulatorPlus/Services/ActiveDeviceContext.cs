@@ -3,32 +3,38 @@ using AndroidEmulatorPlus.Models;
 namespace AndroidEmulatorPlus.Services;
 
 /// <summary>
-/// Owns the user-selected phone and emulator serials used by every device-facing
-/// workflow. A single connected device is selected implicitly; multiple devices
-/// require an explicit top-bar selection so an operation cannot target the wrong
-/// transport.
+/// Owns the phone and the emulator that every device-facing workflow uses. A device that's alone is chosen by itself.
+/// With more than one, the user chooses in the top bar, and that choice only changes when the user changes it or the
+/// device disconnects. Then nothing is chosen, so an operation can't end up on another device.
 /// </summary>
 public sealed class ActiveDeviceContext
 {
-    private string? _phoneSerial;
-    private string? _emulatorSerial;
+    private readonly Choice _phone = new("phone");
+    private readonly Choice _emulator = new("emulator");
 
-    public event Action? Changed;
+    /// <summary>Another phone is chosen, or none, or its state changed.</summary>
+    public event Action? PhoneChanged;
 
-    public string? SelectedPhoneSerial => _phoneSerial;
-    public string? SelectedEmulatorSerial => _emulatorSerial;
+    /// <summary>Another emulator is chosen, or none, or its state changed.</summary>
+    public event Action? EmulatorChanged;
 
-    /// <summary>
-    /// Resolves the selected phone. If there is exactly one phone, it is safe to
-    /// use without an explicit combo-box selection. Multiple phones return null
-    /// until the user selects one.
-    /// </summary>
+    public string? SelectedPhoneSerial => _phone.Device?.Serial;
+    public string? SelectedEmulatorSerial => _emulator.Device?.Serial;
+
+    /// <summary>Takes over a new device list from adb.</summary>
+    public void Update(IReadOnlyList<Device> devices)
+    {
+        if (_phone.Update(devices.Where(static d => !d.IsEmulator).ToList())) PhoneChanged?.Invoke();
+        if (_emulator.Update(devices.Where(static d => d.IsEmulator).ToList())) EmulatorChanged?.Invoke();
+    }
+
+    /// <summary>The chosen phone, or the only one. Null when the user has to choose first.</summary>
     public Device? ResolvePhone(IEnumerable<Device> devices)
-        => Resolve(devices.Where(static d => !d.IsEmulator), _phoneSerial);
+        => _phone.Resolve(devices.Where(static d => !d.IsEmulator).ToList());
 
-    /// <summary>Resolves the selected emulator using the same ambiguity rule as phones.</summary>
+    /// <summary>The chosen emulator, or the only one. Null when the user has to choose first.</summary>
     public Device? ResolveEmulator(IEnumerable<Device> devices)
-        => Resolve(devices.Where(static d => d.IsEmulator), _emulatorSerial);
+        => _emulator.Resolve(devices.Where(static d => d.IsEmulator).ToList());
 
     public Device? ResolveOnlinePhone(IEnumerable<Device> devices)
     {
@@ -42,45 +48,73 @@ public sealed class ActiveDeviceContext
         return emulator?.IsOnline == true ? emulator : null;
     }
 
+    /// <summary>Why there's no phone to work with.</summary>
     public string ExplainPhoneSelection(IEnumerable<Device> devices)
-        => Explain(devices.Where(static d => !d.IsEmulator), _phoneSerial, "phone");
+        => _phone.Explain(devices.Where(static d => !d.IsEmulator).ToList());
 
+    /// <summary>Why there's no emulator to work with.</summary>
     public string ExplainEmulatorSelection(IEnumerable<Device> devices)
-        => Explain(devices.Where(static d => d.IsEmulator), _emulatorSerial, "emulator");
+        => _emulator.Explain(devices.Where(static d => d.IsEmulator).ToList());
 
     public void SelectPhone(Device? device)
-        => Set(ref _phoneSerial, device?.Serial);
+    {
+        if (_phone.Select(device)) PhoneChanged?.Invoke();
+    }
 
     public void SelectEmulator(Device? device)
-        => Set(ref _emulatorSerial, device?.Serial);
-
-    private static Device? Resolve(IEnumerable<Device> candidates, string? selectedSerial)
     {
-        var list = candidates.ToList();
-        if (selectedSerial is not null)
-            return list.FirstOrDefault(d => string.Equals(d.Serial, selectedSerial, StringComparison.Ordinal));
-        return list.Count == 1 ? list[0] : null;
+        if (_emulator.Select(device)) EmulatorChanged?.Invoke();
     }
 
-    private static string Explain(IEnumerable<Device> candidates, string? selectedSerial, string kind)
+    private sealed class Choice(string kind)
     {
-        var list = candidates.ToList();
-        if (list.Count == 0) return $"No {kind} is connected.";
-        if (selectedSerial is not null)
+        public Device? Device { get; private set; }
+
+        /// <summary>The chosen device that disconnected, until the user chooses again or none are left.</summary>
+        private string? _lost;
+        private bool _several;
+
+        /// <summary>True when the device to work with, or the reason why there's none, is different now.</summary>
+        public bool Update(List<Device> devices)
         {
-            var selected = list.FirstOrDefault(d => string.Equals(d.Serial, selectedSerial, StringComparison.Ordinal));
-            if (selected is null) return $"Selected {kind} '{selectedSerial}' is no longer connected; choose another target.";
-            if (!selected.IsOnline) return $"Selected {kind} '{selectedSerial}' is not online (state: {selected.State}); resolve ADB trust first.";
-            return $"Selected {kind} '{selectedSerial}' is unavailable.";
+            var before = (Device, _lost, _several);
+            if (Device is { } chosen)
+            {
+                Device = devices.Find(d => d.Serial == chosen.Serial);
+                if (Device is null) _lost = chosen.Display;
+            }
+            if (devices.Count == 0) _lost = null;
+            // After a disconnect even the only one left waits for the user. An emulator that starts next can get the
+            // same serial, so the same goes for a serial that comes back.
+            if (Device is null && _lost is null && devices.Count == 1) Device = devices[0];
+            _several = Device is null && devices.Count > 1;
+            return before != (Device, _lost, _several);
         }
-        if (list.Count > 1) return $"Select an active {kind} in the top bar before running this operation.";
-        return $"The connected {kind} is not online (state: {list[0].State}); resolve ADB trust first.";
-    }
 
-    private void Set(ref string? field, string? value)
-    {
-        if (string.Equals(field, value, StringComparison.Ordinal)) return;
-        field = value;
-        Changed?.Invoke();
+        public bool Select(Device? device)
+        {
+            var before = (Device?.Serial, _lost);
+            Device = device;
+            _lost = null;
+            return before != (Device?.Serial, _lost);
+        }
+
+        public Device? Resolve(List<Device> devices)
+        {
+            if (Device is { } chosen) return devices.Find(d => d.Serial == chosen.Serial);
+            return _lost is null && devices.Count == 1 ? devices[0] : null;
+        }
+
+        public string Explain(List<Device> devices)
+        {
+            if (devices.Count == 0) return $"No {kind} is connected.";
+            if (Resolve(devices) is { } device)
+                return device.State == "unauthorized"
+                    ? $"{device.Display} hasn't allowed USB debugging from this PC yet. Accept the prompt on its screen."
+                    : $"{device.Display} isn't ready yet. adb says it's '{device.State}'.";
+            return (_lost ?? Device?.Display) is { } lost
+                ? $"{lost} has disconnected. Choose the {kind} to use in the top bar."
+                : $"Several {kind}s are connected. Choose the {kind} to use in the top bar.";
+        }
     }
 }

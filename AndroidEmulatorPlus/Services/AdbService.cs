@@ -69,7 +69,7 @@ public class AdbService
         return BuildDiagnostics(device, platformTools, apiLevel, securityPatch, DateTime.UtcNow);
     }
 
-    public async Task<string?> PlatformToolsVersionAsync(CancellationToken ct = default)
+    public virtual async Task<string?> PlatformToolsVersionAsync(CancellationToken ct = default)
     {
         try
         {

@@ -57,7 +57,7 @@
                     </Border>
                     <ComboBox ItemsSource="{Binding AvailablePhones}" SelectedItem="{Binding SelectedPhone}"
                               DisplayMemberPath="Display" Margin="4" MinWidth="80" MaxWidth="200"
-                              Visibility="{Binding HasMultiplePhones, Converter={x:Static views:BoolToVisibilityConverter.Instance}}"
+                              Visibility="{Binding CanChoosePhone, Converter={x:Static views:BoolToVisibilityConverter.Instance}}"
                               AutomationProperties.Name="Select active phone"/>
                     <Border Style="{StaticResource StatusPill}" Margin="4" Background="{DynamicResource SurfaceBrush}" ToolTip="{Binding EmulatorDetailText}">
                         <StackPanel Orientation="Horizontal">
@@ -68,7 +68,7 @@
                     </Border>
                     <ComboBox ItemsSource="{Binding AvailableEmulators}" SelectedItem="{Binding SelectedEmulator}"
                               DisplayMemberPath="Serial" Margin="4" MinWidth="80" MaxWidth="200"
-                              Visibility="{Binding HasMultipleEmulators, Converter={x:Static views:BoolToVisibilityConverter.Instance}}"
+                              Visibility="{Binding CanChooseEmulator, Converter={x:Static views:BoolToVisibilityConverter.Instance}}"
                               AutomationProperties.Name="Select active emulator"/>
                     <Button Style="{StaticResource SmallButton}" Margin="10,8,0,8"
                             Content="Screenshot"
@@ -81,8 +81,8 @@
                             Content="{Binding RecordButtonText}"
                             AutomationProperties.Name="Record emulator screen"
                             Command="{Binding RecordCommand}"
-                            IsEnabled="{Binding HasEmulatorAttached}"
-                            Visibility="{Binding HasEmulatorAttached, Converter={x:Static views:BoolToVisibilityConverter.Instance}}"
+                            IsEnabled="{Binding CanRecord}"
+                            Visibility="{Binding CanRecord, Converter={x:Static views:BoolToVisibilityConverter.Instance}}"
                             ToolTip="Start / stop screenrecord on the attached emulator (capped at 3 min by Android)"/>
                     <Button Style="{StaticResource SmallButton}" Margin="8,8,0,8"
                             Content="Mirror"

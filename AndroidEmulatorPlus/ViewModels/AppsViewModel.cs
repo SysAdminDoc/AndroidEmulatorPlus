@@ -39,12 +39,14 @@ public sealed partial class AppsViewModel : ObservableObject
         _cache = cache;
         _bundleInstaller = bundleInstaller;
         foreach (var p in _presets.Presets) BloatPresets.Add(p);
-        _activeDevices.Changed += () => _lifetime.Track(RefreshAsync());
+        _activeDevices.EmulatorChanged += () => _lifetime.Track(RefreshAsync());
     }
 
     [ObservableProperty] private bool _verifySignaturesBeforeInstall = true;
     private CancellationTokenSource? _refreshCts;
     private int _refreshGeneration;
+    /// <summary>The emulator the list came from.</summary>
+    private string? _listedSerial;
 
     /// <summary>Applies a preset by id (used by ItemsControl button bindings).</summary>
     [RelayCommand]
@@ -60,15 +62,22 @@ public sealed partial class AppsViewModel : ObservableObject
     private async Task RefreshAsync()
     {
         var emu = _activeDevices.ResolveOnlineEmulator(_monitor.Current);
-        if (emu is null)
+        var generation = Interlocked.Increment(ref _refreshGeneration);
+        _refreshCts?.Cancel();
+        // Apps checked on one emulator must never be uninstalled from another.
+        if (emu?.Serial != _listedSerial)
         {
             Apps.Clear();
             NotifyListStateChanged();
+            _listedSerial = emu?.Serial;
+        }
+        if (emu is null)
+        {
+            if (_refreshCts is not null) IsBusy = false; // The refresh that was going on is canceled.
+            _refreshCts = null;
             _log.Warning(_activeDevices.ExplainEmulatorSelection(_monitor.Current));
             return;
         }
-        var generation = Interlocked.Increment(ref _refreshGeneration);
-        _refreshCts?.Cancel();
         var refreshCts = _lifetime.Link();
         _refreshCts = refreshCts;
         var ct = refreshCts.Token;
@@ -77,9 +86,13 @@ public sealed partial class AppsViewModel : ObservableObject
         {
             var list = await _apps.ListAsync(emu.Serial, includeSystem: IncludeSystem, includeDisabled: IncludeDisabled, ct: ct);
             if (generation != _refreshGeneration) return;
+            var selected = Apps.Where(a => a.IsSelected).Select(a => a.Package).ToHashSet();
             Apps.Clear();
             foreach (var a in list)
+            {
+                a.IsSelected = selected.Contains(a.Package);
                 Apps.Add(a);
+            }
             NotifyListStateChanged();
         }
         catch (OperationCanceledException) { }

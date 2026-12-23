@@ -28,11 +28,18 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty] private string _phoneDetailText = "No phone connected.";
     [ObservableProperty] private string _emulatorStatusText = "no emulator";
     [ObservableProperty] private string _emulatorDetailText = "No emulator connected.";
-    [ObservableProperty] private bool _hasEmulatorAttached;
-    [ObservableProperty] private bool _isRecording;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRecord))]
+    private bool _hasEmulatorAttached;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRecord))]
+    private bool _isRecording;
+    /// <summary>A recording can be stopped whichever emulator is chosen now, or none.</summary>
+    public bool CanRecord => HasEmulatorAttached || IsRecording;
     [ObservableProperty] private string _recordButtonText = "Record";
-    [ObservableProperty] private bool _hasMultiplePhones;
-    [ObservableProperty] private bool _hasMultipleEmulators;
+    /// <summary>There's something to choose: several phones, or one that isn't chosen because another disconnected.</summary>
+    [ObservableProperty] private bool _canChoosePhone;
+    [ObservableProperty] private bool _canChooseEmulator;
     public ObservableCollection<Device> AvailablePhones { get; } = new();
     public ObservableCollection<Device> AvailableEmulators { get; } = new();
     [ObservableProperty] private Device? _selectedPhone;
@@ -72,16 +79,26 @@ public sealed partial class MainViewModel : ObservableObject
         _settings = settings;
         _scrcpy = scrcpy;
         _updates = updates;
-        _devices.Changed += OnDevicesChanged;
+        _devices.Changed += UpdateDevices;
         RefreshSdk();
         // If the SDK isn't there yet, land on Install rather than the empty AVDs list.
         if (!_sdk.IsReady) _activeSection = "Install";
         Log.Info("AndroidEmulatorPlus v0.2.8 ready.");
     }
 
-    partial void OnSelectedPhoneChanged(Device? value) => _activeDevices.SelectPhone(value);
+    partial void OnSelectedPhoneChanged(Device? value)
+    {
+        if (_updatingDevices || value is null) return;
+        _activeDevices.SelectPhone(value);
+        ShowDevices();
+    }
 
-    partial void OnSelectedEmulatorChanged(Device? value) => _activeDevices.SelectEmulator(value);
+    partial void OnSelectedEmulatorChanged(Device? value)
+    {
+        if (_updatingDevices || value is null) return;
+        _activeDevices.SelectEmulator(value);
+        ShowDevices();
+    }
 
     [RelayCommand]
     private void OpenSettings()
@@ -110,36 +127,32 @@ public sealed partial class MainViewModel : ObservableObject
 
     private string? _lastSeenEmuSerial;
     private int _deviceDetailsGeneration;
+    private bool _updatingDevices;
 
-    private void OnDevicesChanged(IReadOnlyList<Device> devs)
+    /// <summary>Shows a new device list. The chosen phone and emulator stay chosen while they're connected.</summary>
+    public void UpdateDevices(IReadOnlyList<Device> devs)
     {
-        var phones = devs.Where(d => !d.IsEmulator).ToList();
-        var emus = devs.Where(d => d.IsEmulator).ToList();
+        // Emptying a list makes its box write back that nothing is chosen. That isn't the user's choice.
+        _updatingDevices = true;
+        try
+        {
+            Fill(AvailablePhones, devs.Where(d => !d.IsEmulator));
+            Fill(AvailableEmulators, devs.Where(d => d.IsEmulator));
+            _activeDevices.Update(devs);
+            SelectedPhone = _activeDevices.ResolvePhone(devs);
+            SelectedEmulator = _activeDevices.ResolveEmulator(devs);
+        }
+        finally { _updatingDevices = false; }
+        ShowDevices();
 
-        AvailablePhones.Clear();
-        foreach (var p in phones) AvailablePhones.Add(p);
-        AvailableEmulators.Clear();
-        foreach (var e in emus) AvailableEmulators.Add(e);
-
-        HasMultiplePhones = phones.Count > 1;
-        HasMultipleEmulators = emus.Count > 1;
-
-        if (SelectedPhone is null || !phones.Any(p => p.Serial == SelectedPhone.Serial))
-            SelectedPhone = phones.FirstOrDefault();
-        if (SelectedEmulator is null || !emus.Any(e => e.Serial == SelectedEmulator.Serial))
-            SelectedEmulator = emus.FirstOrDefault();
-
-        var phone = SelectedPhone;
-        var emu = SelectedEmulator;
-        EmulatorStatusText = emu is null ? "no emulator" : $"{emu.Serial}";
-        PhoneStatusText = phone is null ? "no phone" : phone.Display;
-        PhoneDetailText = phone is null ? "No phone connected." : "Checking device trust details...";
-        EmulatorDetailText = emu is null ? "No emulator connected." : "Checking device trust details...";
-        HasEmulatorAttached = emu is not null && emu.IsOnline;
-        _lifetime.Track(RefreshDeviceDiagnosticsAsync(phone, emu, ++_deviceDetailsGeneration));
+        static void Fill(ObservableCollection<Device> list, IEnumerable<Device> devices)
+        {
+            list.Clear();
+            foreach (var d in devices) list.Add(d);
+        }
 
         // C-16: auto-launch scrcpy when a new emulator comes online.
-        var currentSerial = emu?.IsOnline == true ? emu.Serial : null;
+        var currentSerial = SelectedEmulator?.IsOnline == true ? SelectedEmulator.Serial : null;
         if (_settings.Current.AutoScrcpy
             && currentSerial is not null
             && currentSerial != _lastSeenEmuSerial)
@@ -147,6 +160,20 @@ public sealed partial class MainViewModel : ObservableObject
             try { _scrcpy.Launch(currentSerial); } catch { }
         }
         _lastSeenEmuSerial = currentSerial;
+    }
+
+    private void ShowDevices()
+    {
+        var phone = SelectedPhone;
+        var emu = SelectedEmulator;
+        CanChoosePhone = AvailablePhones.Count > 1 || (phone is null && AvailablePhones.Count > 0);
+        CanChooseEmulator = AvailableEmulators.Count > 1 || (emu is null && AvailableEmulators.Count > 0);
+        PhoneStatusText = phone?.Display ?? (CanChoosePhone ? "choose a phone" : "no phone");
+        EmulatorStatusText = emu?.Serial ?? (CanChooseEmulator ? "choose an emulator" : "no emulator");
+        PhoneDetailText = phone is null ? _activeDevices.ExplainPhoneSelection(AvailablePhones) : "Checking device trust details...";
+        EmulatorDetailText = emu is null ? _activeDevices.ExplainEmulatorSelection(AvailableEmulators) : "Checking device trust details...";
+        HasEmulatorAttached = emu is not null && emu.IsOnline;
+        _lifetime.Track(RefreshDeviceDiagnosticsAsync(phone, emu, ++_deviceDetailsGeneration));
     }
 
     private async Task RefreshDeviceDiagnosticsAsync(Device? phone, Device? emu, int generation)

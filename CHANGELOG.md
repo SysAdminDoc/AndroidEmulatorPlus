@@ -140,6 +140,18 @@ All notable changes to this project will be documented here. Format follows [Kee
   the disk first.
 - When an AVD can't be started, renamed or deleted, the log says why. Some of
   those failures opened the error window instead.
+- The phone and emulator you choose in the top bar stay chosen when another device
+  is plugged in, starts or goes away. If the chosen one disconnects, nothing is
+  chosen, and the top bar asks you to pick again before anything runs on another
+  device.
+- Migrate lists packages unchecked. What you check, and the parts you turn off for
+  a package, stay as they were when the list is refreshed or the phone drops out
+  for a moment.
+- Apps keeps its check marks on a refresh and clears them when you switch to
+  another emulator, so an app checked on one can't be uninstalled from the other.
+- "Select all" on Migrate leaves packages alone that the filter is hiding.
+- Pages name what's wrong with a device: not connected, not chosen yet, not
+  allowed to debug, or still offline.
 
 ## [0.2.8] — 2026-08-11
 

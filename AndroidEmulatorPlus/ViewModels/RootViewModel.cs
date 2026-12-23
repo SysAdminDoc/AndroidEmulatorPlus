@@ -58,7 +58,7 @@ public sealed partial class RootViewModel : ObservableObject
         _caCert = caCert;
         _frida = frida;
         _toast = toast;
-        _activeDevices.Changed += () => _lifetime.Track(RefreshAsync());
+        _activeDevices.EmulatorChanged += () => _lifetime.Track(RefreshAsync());
     }
 
     /// <summary>C-07 / R-03: opens the Magisk module manager for the selected AVD.</summary>
@@ -92,7 +92,7 @@ public sealed partial class RootViewModel : ObservableObject
         }
         else
         {
-            Status = "No emulator running.";
+            Status = _activeDevices.ExplainEmulatorSelection(_monitor.Current);
             FridaStatus = "No emulator attached.";
             IsFridaRunning = false;
         }

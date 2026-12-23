@@ -58,6 +58,59 @@ public sealed class ActiveDeviceContextTests
         Assert.Equal(emulator, context.ResolveOnlineEmulator(current));
     }
 
+    [Fact]
+    public void A_change_is_reported_only_for_the_kind_it_concerns()
+    {
+        var context = new ActiveDeviceContext();
+        var phone = Device("phone", isEmulator: false);
+        var first = Device("emulator-5554", isEmulator: true);
+        var second = Device("emulator-5556", isEmulator: true);
+        var changes = new List<string>();
+        context.PhoneChanged += () => changes.Add("phone");
+        context.EmulatorChanged += () => changes.Add("emulator");
+        void AssertChanges(Action action, params string[] expected)
+        {
+            changes.Clear();
+            action();
+            Assert.Equal(expected, changes);
+        }
+
+        AssertChanges(() => context.Update([phone]), "phone");
+        AssertChanges(() => context.Update([phone, first]), "emulator");
+        AssertChanges(() => context.Update([phone, first, second]));
+        AssertChanges(() => context.SelectEmulator(second), "emulator");
+        AssertChanges(() => context.SelectEmulator(second));
+        AssertChanges(() => context.Update([phone, second]));
+        AssertChanges(() => context.Update([phone, second with { State = "offline" }]), "emulator");
+        AssertChanges(() => context.Update([first]), "phone", "emulator");
+        AssertChanges(() => context.Update([]), "emulator");
+    }
+
+    [Theory]
+    [InlineData("offline", "phone isn't ready yet. adb says it's 'offline'.")]
+    [InlineData("unauthorized", "phone hasn't allowed USB debugging from this PC yet. Accept the prompt on its screen.")]
+    public void The_reason_names_what_is_wrong_with_the_device(string state, string reason)
+    {
+        var context = new ActiveDeviceContext();
+        Device[] devices = [Device("phone", isEmulator: false) with { State = state }];
+        context.Update(devices);
+
+        Assert.Null(context.ResolveOnlinePhone(devices));
+        Assert.Equal(reason, context.ExplainPhoneSelection(devices));
+        Assert.Equal("No emulator is connected.", context.ExplainEmulatorSelection(devices));
+    }
+
+    [Fact]
+    public void Several_devices_at_once_need_a_choice()
+    {
+        var context = new ActiveDeviceContext();
+        Device[] devices = [Device("emulator-5554", isEmulator: true), Device("emulator-5556", isEmulator: true)];
+        context.Update(devices);
+
+        Assert.Null(context.SelectedEmulatorSerial);
+        Assert.Equal("Several emulators are connected. Choose the emulator to use in the top bar.", context.ExplainEmulatorSelection(devices));
+    }
+
     private static Device Device(string serial, bool isEmulator)
         => new(serial, "device", "", "", isEmulator);
 }
