@@ -15,9 +15,15 @@ public partial class MainWindow : Window
     private readonly SdkLocator _sdk;
     private readonly AvdService _avds;
     private readonly UpdateService _updates;
+    private readonly AppLifetime _lifetime;
+    private readonly ShutdownService _shutdown;
+    private bool _closing, _stopped;
 
-    public MainWindow(LogService log, MainViewModel vm, SettingsService settings, SdkLocator sdk, AvdService avds, UpdateService updates)
+    public MainWindow(LogService log, MainViewModel vm, SettingsService settings, SdkLocator sdk, AvdService avds, UpdateService updates,
+        AppLifetime lifetime, ShutdownService shutdown)
     {
+        _lifetime = lifetime;
+        _shutdown = shutdown;
         _log = log;
         _vm = vm;
         _settings = settings;
@@ -63,11 +69,28 @@ public partial class MainWindow : Window
     private void StartBackgroundUpdateCheck()
     {
         if (!_settings.Current.AutoUpdateChecks) return;
-        _ = Task.Run(async () =>
-        {
-            try { await _updates.CheckAndDownloadAsync(restart: false); }
-            catch (Exception ex) { _log.Warning($"Background update check failed: {ex.Message}"); }
-        });
+        _lifetime.Track(Task.Run(() => _updates.CheckAndDownloadAsync(restart: false, _lifetime.Stopping)));
+    }
+
+    /// <summary>The window disappears at once. The app exits when its work has stopped and its emulators have shut down.</summary>
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        base.OnClosing(e);
+        if (_stopped || e.Cancel) return;
+        e.Cancel = true;
+        if (_closing) return;
+        _closing = true;
+        // A window can't be hidden or closed from inside this event.
+        _ = Dispatcher.InvokeAsync(StopThenCloseAsync);
+    }
+
+    private async Task StopThenCloseAsync()
+    {
+        Hide();
+        try { await _shutdown.StopAsync(_vm.RunningCommands()); }
+        catch (Exception ex) { _log.Error($"Closing: {ex.Message}"); }
+        _stopped = true;
+        Close();
     }
 
     private void ClearLog_Click(object sender, RoutedEventArgs e) => _log.Clear();

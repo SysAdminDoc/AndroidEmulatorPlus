@@ -46,13 +46,15 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly SettingsService _settings;
     private readonly ScrcpyService _scrcpy;
     private readonly UpdateService _updates;
+    private readonly AppLifetime _lifetime;
 
     public MainViewModel(LogService log,
         AvdViewModel avd, RootViewModel root, MigrateViewModel mig,
         AppsViewModel apps, ConfigViewModel cfg, InstallViewModel install, LogcatViewModel logcat, ConsoleViewModel console,
         SdkLocator sdk, DeviceMonitor devices, ActiveDeviceContext activeDevices, AdbService adb, ScreenRecordService record,
-        SettingsService settings, ScrcpyService scrcpy, UpdateService updates)
+        SettingsService settings, ScrcpyService scrcpy, UpdateService updates, AppLifetime lifetime)
     {
+        _lifetime = lifetime;
         Log = log;
         AvdVm = avd;
         RootVm = root;
@@ -84,7 +86,7 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private void OpenSettings()
     {
-        var dlg = new Views.SettingsDialog(_settings, _updates)
+        var dlg = new Views.SettingsDialog(_settings, _updates, _lifetime)
         {
             Owner = System.Windows.Application.Current?.MainWindow,
         };
@@ -134,7 +136,7 @@ public sealed partial class MainViewModel : ObservableObject
         PhoneDetailText = phone is null ? "No phone connected." : "Checking device trust details...";
         EmulatorDetailText = emu is null ? "No emulator connected." : "Checking device trust details...";
         HasEmulatorAttached = emu is not null && emu.IsOnline;
-        _ = RefreshDeviceDiagnosticsAsync(phone, emu, ++_deviceDetailsGeneration);
+        _lifetime.Track(RefreshDeviceDiagnosticsAsync(phone, emu, ++_deviceDetailsGeneration));
 
         // C-16: auto-launch scrcpy when a new emulator comes online.
         var currentSerial = emu?.IsOnline == true ? emu.Serial : null;
@@ -200,20 +202,25 @@ public sealed partial class MainViewModel : ObservableObject
         return $"{name} · {details.Transport} · {api} · {patch}";
     }
 
-    private string MediaDir => !string.IsNullOrWhiteSpace(_settings.Current.MediaDir)
-        ? _settings.Current.MediaDir!
-        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "AndroidEmulatorPlus");
+    /// <summary>The commands that are running now, on every page.</summary>
+    public IEnumerable<Task> RunningCommands()
+        => new object[] { this, AvdVm, RootVm, MigrateVm, AppsVm, ConfigVm, InstallVm, LogcatVm, ConsoleVm }
+            .SelectMany(page => page.GetType().GetProperties()
+                .Where(p => typeof(IAsyncRelayCommand).IsAssignableFrom(p.PropertyType))
+                .Select(p => ((IAsyncRelayCommand)p.GetValue(page)!).ExecutionTask))
+            .OfType<Task>()
+            .Where(t => !t.IsCompleted);
 
     [RelayCommand]
     private async Task ScreenshotAsync()
     {
         var emu = _activeDevices.ResolveOnlineEmulator(_devices.Current);
         if (emu is null) { Log.Warning(_activeDevices.ExplainEmulatorSelection(_devices.Current)); return; }
-        var dir = MediaDir;
+        var dir = _settings.MediaFolder;
         var dest = Path.Combine(dir, $"screenshot-{DateTime.Now:yyyyMMdd-HHmmss}.png");
         Log.Info($"Taking screenshot from {emu.Serial}…");
         bool ok;
-        try { ok = await _adb.ScreenshotAsync(emu.Serial, dest); }
+        try { ok = await _adb.ScreenshotAsync(emu.Serial, dest, _lifetime.Stopping); }
         catch (Exception ex)
         {
             Log.Error("Screenshot failed: " + ex.Message);
@@ -287,7 +294,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (_record.IsRecording)
         {
-            var dir = MediaDir;
+            var dir = _settings.MediaFolder;
             string? local = null;
             try { local = await _record.StopAsync(dir); }
             catch (Exception ex) { Log.Error("Recording stop failed: " + ex.Message); }
@@ -296,7 +303,7 @@ public sealed partial class MainViewModel : ObservableObject
                 IsRecording = false;
                 RecordButtonText = "Record";
             }
-            if (local is not null)
+            if (local is not null && !_lifetime.Stopping.IsCancellationRequested)
             {
                 try { Process.Start(new ProcessStartInfo(System.IO.Path.GetDirectoryName(local)!) { UseShellExecute = true }); }
                 catch { }

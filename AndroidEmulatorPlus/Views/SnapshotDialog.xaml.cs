@@ -8,13 +8,15 @@ public partial class SnapshotDialog : Window
     private readonly SnapshotService _svc;
     private readonly string _avdName;
     private readonly string? _serial;
+    private readonly AppLifetime _lifetime;
     private bool _busy;
 
-    public SnapshotDialog(SnapshotService svc, string avdName, string? runningSerial)
+    public SnapshotDialog(SnapshotService svc, string avdName, string? runningSerial, AppLifetime lifetime)
     {
         _svc = svc;
         _avdName = avdName;
         _serial = runningSerial;
+        _lifetime = lifetime;
         InitializeComponent();
         HeaderText.Text = $"Snapshots for '{avdName}'";
         Refresh();
@@ -40,7 +42,9 @@ public partial class SnapshotDialog : Window
         DeleteBtn.IsEnabled = !busy;
     }
 
-    private async void Save_Click(object sender, RoutedEventArgs e)
+    private void Save_Click(object sender, RoutedEventArgs e) => _lifetime.Track(SaveAsync());
+
+    private async Task SaveAsync()
     {
         if (_busy) return;
         if (_serial is null) { StatusText.Text = "Launch the AVD first."; return; }
@@ -62,7 +66,9 @@ public partial class SnapshotDialog : Window
         finally { SetBusy(false); }
     }
 
-    private async void Load_Click(object sender, RoutedEventArgs e)
+    private void Load_Click(object sender, RoutedEventArgs e) => _lifetime.Track(LoadAsync());
+
+    private async Task LoadAsync()
     {
         if (_busy) return;
         if (_serial is null) { StatusText.Text = "Launch the AVD first."; return; }

@@ -30,7 +30,7 @@ public partial class AppsView : UserControl
     private void OnDrop(object sender, DragEventArgs e)
     {
         if (!TryExtractApks(e.Data, out var files)) return;
-        if (DataContext is AppsViewModel vm) _ = vm.InstallApkFilesAsync(files);
+        if (DataContext is AppsViewModel vm) vm.InstallDropped(files);
         e.Handled = true;
     }
 }

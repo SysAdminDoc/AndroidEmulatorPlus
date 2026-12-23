@@ -18,6 +18,9 @@ public class EmulatorService
     /// </summary>
     private readonly ConcurrentDictionary<string, Process> _children = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>The emulators the app has asked to shut down. Their exit isn't a failed launch.</summary>
+    private readonly ConcurrentDictionary<Process, byte> _asked = new();
+
     public EmulatorService(SdkLocator sdk, LogService log)
     {
         _sdk = sdk;
@@ -88,9 +91,10 @@ public class EmulatorService
         {
             if (Interlocked.Exchange(ref handled, 1) != 0) return;
             var elapsed = sinceLaunch.Elapsed;
+            var asked = _asked.TryRemove(proc, out _);
             // Not in the list means the app stopped it, or a newer launch of the same AVD took its place.
             if (!_children.TryRemove(new KeyValuePair<string, Process>(avdName, proc))) return;
-            if (elapsed < FailedLaunchWindow)
+            if (elapsed < FailedLaunchWindow && !asked)
                 _log.Error($"Emulator '{avdName}' failed to start. It stopped after {elapsed.TotalSeconds:0.0} s with exit code {proc.ExitCode}. "
                     + $"To see its own message, run emulator.exe -avd {avdName} in a terminal.");
             try { proc.Dispose(); } catch { }
@@ -121,17 +125,36 @@ public class EmulatorService
         => ProcessRunner.StartDetached(_sdk.EmulatorRequired, args,
             workingDir: System.IO.Path.GetDirectoryName(_sdk.EmulatorRequired));
 
-    /// <summary>Kills every emulator child this session launched. Called on app exit.</summary>
-    public void KillAll()
+    /// <summary>
+    /// Stops an emulator this app launched. <paramref name="ask"/> asks it to shut down, which saves its state, and
+    /// returns false when it couldn't. The process is ended when it wasn't asked or takes longer than the limit.
+    /// </summary>
+    public async Task StopAsync(string avdName, Func<Task<bool>> ask, TimeSpan limit)
     {
-        // TryKill takes each one off the list first, so its exit isn't reported as a failed launch.
-        foreach (var name in _children.Keys.ToArray()) TryKill(name);
+        if (!_children.TryGetValue(avdName, out var proc)) return;
+        _asked.TryAdd(proc, 0);
+        var asked = false;
+        try { asked = await ask(); }
+        catch (Exception ex) { _log.Detail($"Asking '{avdName}' to shut down failed: {ex.Message}"); }
+
+        var deadline = DateTime.UtcNow + limit;
+        while (_children.TryGetValue(avdName, out var now) && ReferenceEquals(now, proc))
+        {
+            if (!asked || DateTime.UtcNow > deadline)
+            {
+                if (asked) _log.Warning($"'{avdName}' didn't shut down within {limit.TotalSeconds:0} seconds, so it was ended.");
+                TryKill(avdName);
+                return;
+            }
+            await Task.Delay(100);
+        }
     }
 
     public void TryKill(string avdName)
     {
         if (_children.TryRemove(avdName, out var p))
         {
+            _asked.TryRemove(p, out _);
             try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
             try { p.Dispose(); } catch { }
         }

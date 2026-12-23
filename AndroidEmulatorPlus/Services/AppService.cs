@@ -34,10 +34,10 @@ public sealed class AppService
     /// is responsible for installing the returned APKs (via install-multiple),
     /// pushing the OBBs, and deleting the WorkDir when done.
     /// </summary>
-    public BundleExtractResult ExtractBundle(string archivePath)
+    public BundleExtractResult ExtractBundle(string archivePath, CancellationToken ct = default)
     {
         var work = Path.Combine(BundleStagingRoot, Guid.NewGuid().ToString("N"));
-        try { SafeArchive.ExtractZip(archivePath, work); }
+        try { SafeArchive.ExtractZip(archivePath, work, ct: ct); }
         catch (ArchiveRejectedException ex)
         {
             throw new InvalidOperationException($"{Path.GetFileName(archivePath)}: {ex.Message}", ex);

@@ -94,14 +94,18 @@ public sealed class UpdateService
         }
     }
 
-    public async Task<UpdateCheckResult> CheckAndDownloadAsync(bool restart)
+    /// <summary>
+    /// Downloads an update if there is one. With <paramref name="restart"/> the updater then waits for the app to exit,
+    /// installs the update and starts the app again, so the caller has to close the app when the result says Restarting.
+    /// </summary>
+    public async Task<UpdateCheckResult> CheckAndDownloadAsync(bool restart, CancellationToken ct = default)
     {
         try
         {
             var manager = new UpdateManager(new GithubSource(RepositoryUrl, accessToken: null, prerelease: false));
             _log.Info("Checking GitHub Releases for application updates...");
 
-            var update = await manager.CheckForUpdatesAsync();
+            var update = await manager.CheckForUpdatesAsync().WaitAsync(ct);
             if (update is null)
             {
                 const string message = "AndroidEmulatorPlus is up to date.";
@@ -111,7 +115,7 @@ public sealed class UpdateService
 
             if (restart)
             {
-                var health = await ValidateFeedAsync(update.TargetFullRelease.Version.ToString());
+                var health = await ValidateFeedAsync(update.TargetFullRelease.Version.ToString(), ct);
                 if (!health.Ok)
                 {
                     var message = $"Update blocked: {health.Summary}";
@@ -121,12 +125,12 @@ public sealed class UpdateService
             }
 
             _log.Info("Update found. Downloading Velopack package...");
-            await manager.DownloadUpdatesAsync(update);
+            await manager.DownloadUpdatesAsync(update, cancelToken: ct);
 
             if (restart)
             {
-                _log.Info("Applying update and restarting...");
-                manager.ApplyUpdatesAndRestart(update);
+                _log.Info("Closing the app to install the update. It starts again by itself.");
+                manager.WaitExitThenApplyUpdates(update, silent: false, restart: true);
                 return new UpdateCheckResult(UpdateFound: true, Downloaded: true, Restarting: true,
                     "Update downloaded. Restarting to apply it...");
             }
@@ -134,6 +138,10 @@ public sealed class UpdateService
             const string pendingMessage = "Update downloaded. It will be applied on the next app launch.";
             _log.Success(pendingMessage);
             return new UpdateCheckResult(UpdateFound: true, Downloaded: true, Restarting: false, pendingMessage);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return new UpdateCheckResult(UpdateFound: false, Downloaded: false, Restarting: false, "The update check was canceled.");
         }
         catch (Exception ex) when (ex.GetType().Name == "NotInstalledException")
         {

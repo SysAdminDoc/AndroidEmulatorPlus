@@ -40,11 +40,13 @@ public sealed partial class RootViewModel : ObservableObject
     [ObservableProperty] private string _downloadProgressText = "";
 
     private CancellationTokenSource? _cts;
+    private readonly AppLifetime _lifetime;
 
     public RootViewModel(RootService root, AdbService adb, AvdService avds, LogService log,
         DeviceMonitor monitor, ActiveDeviceContext activeDevices, SdkLocator sdk, MagiskService magisk,
-        CaCertService caCert, FridaService frida, ToastService toast)
+        CaCertService caCert, FridaService frida, ToastService toast, AppLifetime lifetime)
     {
+        _lifetime = lifetime;
         _root = root;
         _adb = adb;
         _avds = avds;
@@ -56,7 +58,7 @@ public sealed partial class RootViewModel : ObservableObject
         _caCert = caCert;
         _frida = frida;
         _toast = toast;
-        _activeDevices.Changed += () => _ = RefreshAsync();
+        _activeDevices.Changed += () => _lifetime.Track(RefreshAsync());
     }
 
     /// <summary>C-07 / R-03: opens the Magisk module manager for the selected AVD.</summary>
@@ -66,7 +68,7 @@ public sealed partial class RootViewModel : ObservableObject
         string? serial = null;
         await RunExclusiveAsync(async (_, ct) => serial = (await SelectedEmulatorAsync(ct))?.Serial);
         if (serial is null) return;
-        var dlg = new Views.MagiskModulesDialog(_magisk, serial)
+        var dlg = new Views.MagiskModulesDialog(_magisk, serial, _lifetime)
         {
             Owner = System.Windows.Application.Current?.MainWindow,
         };
@@ -137,7 +139,7 @@ public sealed partial class RootViewModel : ObservableObject
     {
         if (IsBusy) return;
         IsBusy = true;
-        _cts = new CancellationTokenSource();
+        _cts = _lifetime.Link();
         try
         {
             await work(new Progress<string>(s => { if (IsBusy) Step = s; _log.Info(s); }), _cts.Token);
@@ -183,7 +185,7 @@ public sealed partial class RootViewModel : ObservableObject
         if (dlg.ShowDialog() != true) return;
 
         IsBusy = true;
-        _cts = new CancellationTokenSource();
+        _cts = _lifetime.Link();
         var progress = new Progress<string>(s => { Step = s; CaCertStatus = s; _log.Info(s); });
         try
         {
@@ -218,7 +220,7 @@ public sealed partial class RootViewModel : ObservableObject
 
         IsBusy = true;
         ResetDownloadProgress();
-        _cts = new CancellationTokenSource();
+        _cts = _lifetime.Link();
         var progress = new Progress<string>(s => { Step = s; FridaStatus = s; _log.Info(s); });
         try
         {

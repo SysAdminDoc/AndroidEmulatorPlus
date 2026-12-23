@@ -9,7 +9,6 @@ public sealed class DeviceMonitor
     private readonly AdbService _adb;
     private readonly LogService _log;
     private readonly SdkLocator _sdk;
-    private CancellationTokenSource? _cts;
 
     public event Action<IReadOnlyList<Device>>? Changed;
     public IReadOnlyList<Device> Current { get; private set; } = Array.Empty<Device>();
@@ -21,20 +20,8 @@ public sealed class DeviceMonitor
         _sdk = sdk;
     }
 
-    public void Start()
-    {
-        _cts?.Cancel();
-        _cts?.Dispose();
-        _cts = new CancellationTokenSource();
-        _ = Task.Run(() => LoopAsync(_cts.Token));
-    }
-
-    public void Stop()
-    {
-        _cts?.Cancel();
-        _cts?.Dispose();
-        _cts = null;
-    }
+    /// <summary>Polls until the token is canceled. No device change is reported after that.</summary>
+    public Task RunAsync(CancellationToken ct) => Task.Run(() => LoopAsync(ct), CancellationToken.None);
 
     private async Task LoopAsync(CancellationToken ct)
     {
@@ -49,11 +36,11 @@ public sealed class DeviceMonitor
                 }
                 var devs = await _adb.ListDevicesAsync(ct);
                 var changed = !devs.SequenceEqual(Current);
-                if (changed)
+                if (changed && !ct.IsCancellationRequested)
                 {
                     Current = devs;
                     if (Application.Current?.Dispatcher is { } d)
-                        _ = d.BeginInvoke(() => Changed?.Invoke(Current));
+                        _ = d.BeginInvoke(() => { if (!ct.IsCancellationRequested) Changed?.Invoke(Current); });
                     else
                         Changed?.Invoke(Current);
                 }

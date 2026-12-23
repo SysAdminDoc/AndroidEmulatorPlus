@@ -41,6 +41,7 @@ public sealed partial class ConsoleViewModel : ObservableObject
     [ObservableProperty] private string _clipboardSyncStatus = "Off";
 
     private CancellationTokenSource? _clipSyncCts;
+    private readonly AppLifetime _lifetime;
     private string _lastEmuClip = "";
     private string _lastHostClip = "";
 
@@ -50,8 +51,9 @@ public sealed partial class ConsoleViewModel : ObservableObject
     public IReadOnlyList<NetworkProfile> NetworkProfiles => _networkProfiles.Profiles;
 
     public ConsoleViewModel(ConsoleService console, AdbService adb, DeviceMonitor monitor, ActiveDeviceContext activeDevices,
-        NetworkProfileService networkProfiles, LogService log)
+        NetworkProfileService networkProfiles, LogService log, AppLifetime lifetime)
     {
+        _lifetime = lifetime;
         _console = console;
         _adb = adb;
         _monitor = monitor;
@@ -191,8 +193,8 @@ public sealed partial class ConsoleViewModel : ObservableObject
         }
         ClipboardSyncEnabled = true;
         ClipboardSyncStatus = "Syncing...";
-        _clipSyncCts = new CancellationTokenSource();
-        _ = ClipboardSyncLoopAsync(_clipSyncCts.Token);
+        _clipSyncCts = _lifetime.Link();
+        _lifetime.Track(ClipboardSyncLoopAsync(_clipSyncCts.Token));
         _log.Info("Clipboard sync started.");
     }
 

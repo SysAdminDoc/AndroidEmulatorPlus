@@ -31,11 +31,15 @@ public sealed class MigrateViewModelTests : IDisposable
         var monitor = new DeviceMonitor(_adb, _log, new SdkLocator(_dir, _dir));
         var seen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         monitor.Changed += _ => seen.TrySetResult();
-        monitor.Start();
-        await seen.Task.WaitAsync(TimeSpan.FromSeconds(30));
-        monitor.Stop();
+        using (var stop = new CancellationTokenSource())
+        {
+            var polling = monitor.RunAsync(stop.Token);
+            await seen.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            stop.Cancel();
+            await polling;
+        }
 
-        var vm = new MigrateViewModel(_adb, _mig, monitor, new ActiveDeviceContext(), _log, new CacheDiagnosticsService(_log), new NoToast());
+        var vm = new MigrateViewModel(_adb, _mig, monitor, new ActiveDeviceContext(), _log, new CacheDiagnosticsService(_log), new NoToast(), new AppLifetime(_log));
         vm.Packages.Add(new AndroidApp { Package = A, IsSelected = true });
         vm.Packages.Add(new AndroidApp { Package = B, IsSelected = false });
         return vm;

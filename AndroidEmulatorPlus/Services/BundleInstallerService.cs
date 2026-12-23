@@ -29,33 +29,33 @@ public sealed class BundleInstallerService
     /// Install a single file (.apk / .apks / .xapk / .apkm) onto <paramref name="serial"/>,
     /// optionally running the verify-before-install gate. Returns true on success.
     /// </summary>
-    public async Task<bool> InstallFileAsync(string serial, string path, bool verifySignatures, System.Func<string, string?, System.Threading.Tasks.Task<bool>>? onSignerMismatch = null)
+    public async Task<bool> InstallFileAsync(string serial, string path, bool verifySignatures, System.Func<string, string?, System.Threading.Tasks.Task<bool>>? onSignerMismatch = null, CancellationToken ct = default)
     {
-        if (verifySignatures && !await VerifyAsync(serial, path, onSignerMismatch))
+        if (verifySignatures && !await VerifyAsync(serial, path, onSignerMismatch, ct))
             return false;
         var ext = Path.GetExtension(path).ToLowerInvariant();
         return ext is ".apks" or ".xapk" or ".apkm"
-            ? await InstallBundleAsync(serial, path)
-            : await InstallSingleAsync(serial, path);
+            ? await InstallBundleAsync(serial, path, ct)
+            : await InstallSingleAsync(serial, path, ct);
     }
 
-    private async Task<bool> InstallSingleAsync(string serial, string apk)
+    private async Task<bool> InstallSingleAsync(string serial, string apk, CancellationToken ct)
     {
-        var r = await _apps.InstallApkAsync(serial, apk);
+        var r = await _apps.InstallApkAsync(serial, apk, ct);
         if (r.Combined.Contains("Success")) return true;
         _log.Error("install failed: " + r.Combined.Trim());
         return false;
     }
 
-    private async Task<bool> InstallBundleAsync(string serial, string bundlePath)
+    private async Task<bool> InstallBundleAsync(string serial, string bundlePath, CancellationToken ct)
     {
         AppService.BundleExtractResult? extracted = null;
         try
         {
-            try { extracted = _apps.ExtractBundle(bundlePath); }
-            catch (System.Exception ex) { _log.Error(ex.Message); return false; }
+            try { extracted = await Task.Run(() => _apps.ExtractBundle(bundlePath, ct), ct); }
+            catch (System.Exception ex) when (ex is not OperationCanceledException) { _log.Error(ex.Message); return false; }
 
-            var inst = await _apps.InstallSplitApksAsync(serial, extracted.Apks);
+            var inst = await _apps.InstallSplitApksAsync(serial, extracted.Apks, ct);
             if (!inst.Combined.Contains("Success"))
             {
                 _log.Error("bundle install failed: " + inst.Combined.Trim());
@@ -71,7 +71,7 @@ public sealed class BundleInstallerService
                 }
                 else
                 {
-                    if (await _apps.InstallObbsAsync(serial, extracted.ObbPackage, extracted) is { } problem)
+                    if (await _apps.InstallObbsAsync(serial, extracted.ObbPackage, extracted, ct) is { } problem)
                     {
                         _log.Error($"The app was installed, but its {extracted.ObbFiles.Count} OBB file(s) weren't: {problem}");
                         return false;
@@ -97,7 +97,7 @@ public sealed class BundleInstallerService
     /// is invoked when the installed package has a different cert; return true to
     /// proceed anyway.
     /// </summary>
-    private async Task<bool> VerifyAsync(string serial, string path, System.Func<string, string?, System.Threading.Tasks.Task<bool>>? onSignerMismatch)
+    private async Task<bool> VerifyAsync(string serial, string path, System.Func<string, string?, System.Threading.Tasks.Task<bool>>? onSignerMismatch, CancellationToken ct)
     {
         if (!_signer.IsAvailable)
         {
@@ -112,7 +112,7 @@ public sealed class BundleInstallerService
             if (ext is ".apks" or ".xapk" or ".apkm")
             {
                 tempDir = Path.Combine(Path.GetTempPath(), $"aep-verify-{System.Guid.NewGuid():N}");
-                try { SafeArchive.ExtractZip(path, tempDir); }
+                try { await Task.Run(() => SafeArchive.ExtractZip(path, tempDir, ct: ct), ct); }
                 catch (ArchiveRejectedException ex)
                 {
                     _log.Error($"{Path.GetFileName(path)}: {ex.Message}");
@@ -131,7 +131,7 @@ public sealed class BundleInstallerService
             string? baseSha = null;
             foreach (var apk in apkPaths)
             {
-                var info = await _signer.InspectAsync(apk);
+                var info = await _signer.InspectAsync(apk, ct);
                 if (!info.Verified)
                 {
                     _log.Error($"apksigner verify FAILED for {Path.GetFileName(apk)}: {info.Raw.Trim()}");
@@ -155,9 +155,9 @@ public sealed class BundleInstallerService
             if (baseSha is null) return true;
 
             _log.Detail($"signer cert SHA-256 {baseSha[..12]}…{(apkPaths.Count > 1 ? $" ({apkPaths.Count} split APKs verified)" : "")}");
-            var pkg = await _signer.ReadPackageNameAsync(apkPaths[0]);
+            var pkg = await _signer.ReadPackageNameAsync(apkPaths[0], ct);
             if (pkg is null) return true;
-            var installedSha = await _signer.InstalledCertShaAsync(_adb, serial, pkg);
+            var installedSha = await _signer.InstalledCertShaAsync(_adb, serial, pkg, ct);
             if (installedSha is null) return true;
 
             if (string.Equals(baseSha, installedSha, System.StringComparison.OrdinalIgnoreCase))
@@ -173,7 +173,7 @@ public sealed class BundleInstallerService
             }
             return await onSignerMismatch(pkg, $"new={baseSha[..12]}…  installed={installedSha[..12]}…");
         }
-        catch (System.Exception ex)
+        catch (System.Exception ex) when (ex is not OperationCanceledException)
         {
             _log.Error("Signature verify failed: " + ex.Message);
             return false;

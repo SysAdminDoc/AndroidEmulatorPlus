@@ -497,7 +497,7 @@ public sealed class RootServiceTests : IDisposable
         var hash = new HashVerificationService(_log);
         var download = new DownloadService(_log, new SettingsService(_log));
         return new RootViewModel(_root, _adb, new AvdService(_sdk, _log), _log, new DeviceMonitor(_adb, _log, _sdk), new ActiveDeviceContext(), _sdk,
-            new MagiskService(_adb, download, _log, hash), new CaCertService(_adb, _log), new FridaService(_adb, download, _log, hash), new NoToast());
+            new MagiskService(_adb, download, _log, hash), new CaCertService(_adb, _log), new FridaService(_adb, download, _log, hash), new NoToast(), new AppLifetime(_log));
     }
 
     [Fact]

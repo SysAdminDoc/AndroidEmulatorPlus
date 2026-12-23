@@ -43,6 +43,7 @@ public sealed partial class InstallViewModel : ObservableObject
     public ObservableCollection<SdkPackageUpdate> SdkPackageUpdates { get; } = new();
 
     private CancellationTokenSource? _cts;
+    private readonly AppLifetime _lifetime;
 
     [RelayCommand]
     private void Cancel() { try { _cts?.Cancel(); } catch { } }
@@ -53,8 +54,9 @@ public sealed partial class InstallViewModel : ObservableObject
     private static string CrashLogPath => Path.Combine(DiagnosticsRoot, "crash.log");
     private static string DailyLogPath => Path.Combine(DiagnosticsRoot, "logs", $"app-{DateTime.Now:yyyyMMdd}.log");
 
-    public InstallViewModel(SdkLocator sdk, DownloadService dl, EmulatorService emu, HashVerificationService hash, SdkmanagerService sdkman, ReleasePreflightService preflight, SupportBundleService bundle, LogService log)
+    public InstallViewModel(SdkLocator sdk, DownloadService dl, EmulatorService emu, HashVerificationService hash, SdkmanagerService sdkman, ReleasePreflightService preflight, SupportBundleService bundle, LogService log, AppLifetime lifetime)
     {
+        _lifetime = lifetime;
         _sdk = sdk;
         _dl = dl;
         _emu = emu;
@@ -72,7 +74,7 @@ public sealed partial class InstallViewModel : ObservableObject
         Step = "Accepting SDK licenses…";
         try
         {
-            await _sdkman.AcceptLicensesAsync(new Progress<string>(s => Step = s));
+            await _sdkman.AcceptLicensesAsync(new Progress<string>(s => Step = s), _lifetime.Stopping);
         }
         finally
         {
@@ -117,7 +119,7 @@ public sealed partial class InstallViewModel : ObservableObject
         Step = "Checking SDK package updates...";
         try
         {
-            var inventory = await _sdkman.ListPackageInventoryAsync();
+            var inventory = await _sdkman.ListPackageInventoryAsync(_lifetime.Stopping);
             var updates = inventory.Updates
                 .Where(SdkmanagerService.IsUpdateManagedByAep)
                 .OrderBy(static update => update.Path, StringComparer.OrdinalIgnoreCase)
@@ -157,13 +159,13 @@ public sealed partial class InstallViewModel : ObservableObject
         Step = "Capturing pre-update inventory...";
         try
         {
-            var before = await _sdkman.ListPackageInventoryAsync();
+            var before = await _sdkman.ListPackageInventoryAsync(_lifetime.Stopping);
 
             Step = "Updating SDK packages...";
-            var ok = await _sdkman.InstallAsync(packages, new Progress<string>(s => Step = s));
+            var ok = await _sdkman.InstallAsync(packages, new Progress<string>(s => Step = s), _lifetime.Stopping);
 
             Step = "Capturing post-update inventory...";
-            var after = await _sdkman.ListPackageInventoryAsync();
+            var after = await _sdkman.ListPackageInventoryAsync(_lifetime.Stopping);
             var receipt = SdkmanagerService.BuildReceipt(packages, before, after);
             try
             {
@@ -250,7 +252,7 @@ public sealed partial class InstallViewModel : ObservableObject
     {
         IsBusy = true;
         Step = "Resolving latest command-line-tools URL…";
-        _cts = new CancellationTokenSource();
+        _cts = _lifetime.Link();
         var ct = _cts.Token;
         try
         {

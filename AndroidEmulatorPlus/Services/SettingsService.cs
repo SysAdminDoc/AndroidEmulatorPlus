@@ -51,6 +51,10 @@ public sealed class SettingsService
 
     public AppSettings Current { get; private set; } = new();
 
+    /// <summary>Where screenshots and recordings go.</summary>
+    public string MediaFolder => Current.MediaDir
+        ?? System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "AndroidEmulatorPlus");
+
     public SettingsService(LogService log)
     {
         _log = log;

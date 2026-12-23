@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
@@ -35,6 +36,18 @@ public sealed class ProcessCancelledException : OperationCanceledException
 
 public static class ProcessRunner
 {
+    /// <summary>The tools that are running now. Detached programs aren't in here.</summary>
+    private static readonly ConcurrentDictionary<Process, byte> Live = new();
+
+    /// <summary>Ends every tool that's still running. For when the app closes.</summary>
+    public static void StopAll()
+    {
+        foreach (var proc in Live.Keys)
+        {
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+        }
+    }
+
     public static Task<ProcessResult> RunAsync(
         string exe,
         IEnumerable<string> args,
@@ -127,6 +140,7 @@ public static class ProcessRunner
         var started = Stopwatch.GetTimestamp();
 
         proc.Start();
+        Live.TryAdd(proc, 0);
         var stdoutTask = ReadLinesAsync(proc.StandardOutput, stdout, onStdOut);
         var stderrTask = ReadLinesAsync(proc.StandardError, stderr, onStdErr);
         Task? stdinTask = stdinLines is null ? null : WriteStdinAsync(proc, stdinLines);
@@ -157,6 +171,7 @@ public static class ProcessRunner
             await StopAndDrainAsync(proc, stdoutTask, stderrTask, stdinTask).ConfigureAwait(false);
             throw;
         }
+        finally { Live.TryRemove(proc, out _); }
     }
 
     private static ProcessStartInfo CreateStartInfo(
@@ -287,6 +302,7 @@ public static class ProcessRunner
         internal RunningProcess(Process process, Action<string>? onStdOut, Action<string>? onStdErr)
         {
             _process = process;
+            Live.TryAdd(process, 0);
             _stdoutTask = ReadLinesAsync(process.StandardOutput, _stdout, onStdOut);
             _stderrTask = ReadLinesAsync(process.StandardError, _stderr, onStdErr);
             _ = CompleteAsync();
@@ -333,6 +349,7 @@ public static class ProcessRunner
                     cancelled: Volatile.Read(ref _stopRequested) != 0,
                     failureReason: ex.Message));
             }
+            finally { Live.TryRemove(_process, out _); }
         }
 
         public void Dispose()

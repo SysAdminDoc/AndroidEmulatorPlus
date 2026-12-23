@@ -17,6 +17,7 @@ public sealed partial class AppsViewModel : ObservableObject
     private readonly PresetService _presets;
     private readonly CacheDiagnosticsService _cache;
     private readonly BundleInstallerService _bundleInstaller;
+    private readonly AppLifetime _lifetime;
 
     public ObservableCollection<AndroidApp> Apps { get; } = new();
     public ObservableCollection<BloatPreset> BloatPresets { get; } = new();
@@ -26,8 +27,9 @@ public sealed partial class AppsViewModel : ObservableObject
     [ObservableProperty] private bool _isBusy;
     [ObservableProperty] private string _uninstallMode = "user"; // "user" (adb uninstall), "user0" (pm uninstall --user 0)
 
-    public AppsViewModel(AppService apps, AdbService adb, DeviceMonitor monitor, ActiveDeviceContext activeDevices, LogService log, PresetService presets, CacheDiagnosticsService cache, BundleInstallerService bundleInstaller)
+    public AppsViewModel(AppService apps, AdbService adb, DeviceMonitor monitor, ActiveDeviceContext activeDevices, LogService log, PresetService presets, CacheDiagnosticsService cache, BundleInstallerService bundleInstaller, AppLifetime lifetime)
     {
+        _lifetime = lifetime;
         _apps = apps;
         _adb = adb;
         _monitor = monitor;
@@ -37,7 +39,7 @@ public sealed partial class AppsViewModel : ObservableObject
         _cache = cache;
         _bundleInstaller = bundleInstaller;
         foreach (var p in _presets.Presets) BloatPresets.Add(p);
-        _activeDevices.Changed += () => _ = RefreshAsync();
+        _activeDevices.Changed += () => _lifetime.Track(RefreshAsync());
     }
 
     [ObservableProperty] private bool _verifySignaturesBeforeInstall = true;
@@ -67,7 +69,7 @@ public sealed partial class AppsViewModel : ObservableObject
         }
         var generation = Interlocked.Increment(ref _refreshGeneration);
         _refreshCts?.Cancel();
-        var refreshCts = new CancellationTokenSource();
+        var refreshCts = _lifetime.Link();
         _refreshCts = refreshCts;
         var ct = refreshCts.Token;
         IsBusy = true;
@@ -96,8 +98,8 @@ public sealed partial class AppsViewModel : ObservableObject
         }
     }
 
-    partial void OnIncludeSystemChanged(bool value) => _ = RefreshAsync();
-    partial void OnIncludeDisabledChanged(bool value) => _ = RefreshAsync();
+    partial void OnIncludeSystemChanged(bool value) => _lifetime.Track(RefreshAsync());
+    partial void OnIncludeDisabledChanged(bool value) => _lifetime.Track(RefreshAsync());
 
     [RelayCommand] private void SetUninstallModeUser() => UninstallMode = "user";
     [RelayCommand] private void SetUninstallModeUser0() => UninstallMode = "user0";
@@ -140,8 +142,8 @@ public sealed partial class AppsViewModel : ObservableObject
             foreach (var a in sel)
             {
                 var r = user0
-                    ? await _apps.UninstallForUser0Async(emu.Serial, a.Package)
-                    : await _apps.UninstallAsync(emu.Serial, a.Package);
+                    ? await _apps.UninstallForUser0Async(emu.Serial, a.Package, _lifetime.Stopping)
+                    : await _apps.UninstallAsync(emu.Serial, a.Package, ct: _lifetime.Stopping);
                 if (r.Combined.Contains("Success")) ok++;
                 else fail++;
             }
@@ -165,7 +167,7 @@ public sealed partial class AppsViewModel : ObservableObject
         {
             foreach (var a in sel)
             {
-                var r = await _apps.ReinstallExistingAsync(emu.Serial, a.Package);
+                var r = await _apps.ReinstallExistingAsync(emu.Serial, a.Package, _lifetime.Stopping);
                 if (r.Combined.Contains("installed for user") || r.Combined.Contains("Success")) ok++;
                 else fail++;
             }
@@ -197,7 +199,7 @@ public sealed partial class AppsViewModel : ObservableObject
             int done = 0;
             foreach (var a in Apps.ToList())
             {
-                a.DataSizeBytes = await _adb.DataSizeAsync(emu.Serial, a.Package);
+                a.DataSizeBytes = await _adb.DataSizeAsync(emu.Serial, a.Package, _lifetime.Stopping);
                 done++;
             }
             _log.Info($"Computed sizes for {done} app(s).");
@@ -217,6 +219,9 @@ public sealed partial class AppsViewModel : ObservableObject
         await InstallApkFilesAsync(dlg.FileNames);
     }
 
+    /// <summary>Installs files that were dropped on the page.</summary>
+    public void InstallDropped(IReadOnlyList<string> files) => _lifetime.Track(InstallApkFilesAsync(files));
+
     public async Task InstallApkFilesAsync(IReadOnlyList<string> files)
     {
         if (files.Count == 0) return;
@@ -231,7 +236,7 @@ public sealed partial class AppsViewModel : ObservableObject
                 _log.Info($"Installing {System.IO.Path.GetFileName(f)}…");
                 var success = await _bundleInstaller.InstallFileAsync(
                     emu.Serial, f, VerifySignaturesBeforeInstall,
-                    onSignerMismatch: OnSignerMismatchAsync);
+                    onSignerMismatch: OnSignerMismatchAsync, ct: _lifetime.Stopping);
                 if (success) { _log.Success("ok"); ok++; } else fail++;
             }
             if (files.Count > 1) _log.Success($"Batch install: {ok} ok, {fail} fail.");
@@ -279,7 +284,7 @@ public sealed partial class AppsViewModel : ObservableObject
         {
             if (sel.Count == 1)
             {
-                await _apps.ExportAppDataAsync(emu.Serial, sel[0].Package, dlg.FileName);
+                await _apps.ExportAppDataAsync(emu.Serial, sel[0].Package, dlg.FileName, _lifetime.Stopping);
             }
             else
             {
@@ -287,7 +292,7 @@ public sealed partial class AppsViewModel : ObservableObject
                 foreach (var a in sel)
                 {
                     var p = System.IO.Path.Combine(dir, $"{a.Package}.zip");
-                    await _apps.ExportAppDataAsync(emu.Serial, a.Package, p);
+                    await _apps.ExportAppDataAsync(emu.Serial, a.Package, p, _lifetime.Stopping);
                 }
             }
         }
@@ -311,7 +316,7 @@ public sealed partial class AppsViewModel : ObservableObject
         try
         {
             foreach (var z in dlg.FileNames)
-                await _apps.ImportAppDataAsync(emu.Serial, z);
+                await _apps.ImportAppDataAsync(emu.Serial, z, _lifetime.Stopping);
             await RefreshAsync();
         }
         finally { IsBusy = false; _cache.NotifyChanged(); }
@@ -336,7 +341,7 @@ public sealed partial class AppsViewModel : ObservableObject
                 var name = System.IO.Path.GetFileName(f);
                 var remote = $"/sdcard/Download/{name}";
                 _log.Info($"Pushing {name} → {remote}…");
-                var r = await _adb.PushAsync(emu.Serial, f, remote);
+                var r = await _adb.PushAsync(emu.Serial, f, remote, _lifetime.Stopping);
                 if (r.Success) { ok++; _log.Success($"Pushed {name}"); }
                 else { fail++; _log.Warning($"Push failed: {r.Combined.Trim()}"); }
             }
@@ -371,7 +376,7 @@ public sealed partial class AppsViewModel : ObservableObject
         IsBusy = true;
         try
         {
-            var r = await _adb.PullAsync(emu.Serial, remotePath, dlg.FileName);
+            var r = await _adb.PullAsync(emu.Serial, remotePath, dlg.FileName, _lifetime.Stopping);
             if (r.Success) _log.Success($"Pulled {remotePath} → {dlg.FileName}");
             else _log.Warning($"Pull failed: {r.Combined.Trim()}");
         }

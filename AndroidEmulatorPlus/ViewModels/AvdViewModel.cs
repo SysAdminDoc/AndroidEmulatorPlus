@@ -28,6 +28,7 @@ public sealed partial class AvdViewModel : ObservableObject
     [ObservableProperty] private bool _isBusy;
     [ObservableProperty] private bool _hasAvds;
     private int _runningStateGeneration;
+    private readonly AppLifetime _lifetime;
 
     // Create form
     [ObservableProperty] private string _newName = "MyEmulator";
@@ -55,8 +56,9 @@ public sealed partial class AvdViewModel : ObservableObject
     };
 
     public AvdViewModel(AvdService avds, EmulatorService emu, AdbService adb,
-        DeviceMonitor monitor, ActiveDeviceContext activeDevices, LogService log, SdkLocator sdk, SdkmanagerService sdkman, SnapshotService snapshots, AvdTemplateService templates, HandoffExportService handoff, RecipeService recipes)
+        DeviceMonitor monitor, ActiveDeviceContext activeDevices, LogService log, SdkLocator sdk, SdkmanagerService sdkman, SnapshotService snapshots, AvdTemplateService templates, HandoffExportService handoff, RecipeService recipes, AppLifetime lifetime)
     {
+        _lifetime = lifetime;
         _avds = avds;
         _emu = emu;
         _adb = adb;
@@ -69,14 +71,14 @@ public sealed partial class AvdViewModel : ObservableObject
         _templates = templates;
         _handoff = handoff;
         _recipes = recipes;
-        _monitor.Changed += _devices => _ = RefreshRunningStateAsync();
+        _monitor.Changed += _ => _lifetime.Track(RefreshRunningStateAsync());
     }
 
     [RelayCommand]
     private void ManageSnapshots(Avd? avd)
     {
         if (avd is null) return;
-        var dlg = new Views.SnapshotDialog(_snapshots, avd.Name, avd.RunningSerial)
+        var dlg = new Views.SnapshotDialog(_snapshots, avd.Name, avd.RunningSerial, _lifetime)
         {
             Owner = System.Windows.Application.Current?.MainWindow,
         };
@@ -90,7 +92,7 @@ public sealed partial class AvdViewModel : ObservableObject
     [RelayCommand]
     private async Task BrowseSystemImagesAsync()
     {
-        var dlg = new Views.SystemImagePickerDialog(_sdkman)
+        var dlg = new Views.SystemImagePickerDialog(_sdkman, _lifetime)
         {
             Owner = System.Windows.Application.Current?.MainWindow,
         };
@@ -219,10 +221,10 @@ public sealed partial class AvdViewModel : ObservableObject
         IsBusy = true;
         try
         {
-            await Task.Run(() => _avds.Duplicate(avd.Name, newName));
+            await Task.Run(() => _avds.Duplicate(avd.Name, newName, _lifetime.Stopping));
             await RefreshAsync();
         }
-        catch (Exception ex) { _log.Error("Duplicate failed: " + ex.Message); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.Error("Duplicate failed: " + ex.Message); }
         finally { IsBusy = false; }
     }
 
@@ -478,7 +480,7 @@ public sealed partial class AvdViewModel : ObservableObject
         IsBusy = true;
         try
         {
-            var result = await _recipes.RunAsync(recipe, emu.Serial, new Progress<string>(s => _log.Info(s)));
+            var result = await _recipes.RunAsync(recipe, emu.Serial, new Progress<string>(s => _log.Info(s)), _lifetime.Stopping);
             _log.Success($"Recipe '{recipe.Name}': {result.Completed} ok, {result.Failed} fail.");
         }
         catch (OperationCanceledException) { _log.Warning("Recipe cancelled."); }

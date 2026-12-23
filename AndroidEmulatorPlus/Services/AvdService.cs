@@ -187,7 +187,7 @@ public class AvdService
     /// 'duplicate' verb, so this is a file-level copy + ini rewrite. The new AVD
     /// inherits the source's snapshots and userdata.
     /// </summary>
-    public void Duplicate(string sourceName, string newName)
+    public void Duplicate(string sourceName, string newName, CancellationToken ct = default)
     {
         if (!IsSafeAvdName(sourceName) || !IsSafeAvdName(newName))
             throw new InvalidOperationException("Invalid AVD name.");
@@ -206,7 +206,7 @@ public class AvdService
             throw new IOException($"'{sourceName}' takes {Gigabytes(needed)} and only {Gigabytes(free)} is free in {_sdk.AvdHome}.");
 
         _log.Info($"Duplicating AVD '{sourceName}' → '{newName}' (this may take a few seconds for large userdata)…");
-        try { CopyAvd(sourceName, srcDir, srcIni, newName, dstDir, dstIni); }
+        try { CopyAvd(sourceName, srcDir, srcIni, newName, dstDir, dstIni, ct); }
         catch
         {
             // A half-made copy would keep its name taken and its space in use.
@@ -226,9 +226,9 @@ public class AvdService
 
     internal static string Gigabytes(long bytes) => $"{bytes / 1024d / 1024 / 1024:0.#} GB";
 
-    private static void CopyAvd(string sourceName, string srcDir, string srcIni, string newName, string dstDir, string dstIni)
+    private static void CopyAvd(string sourceName, string srcDir, string srcIni, string newName, string dstDir, string dstIni, CancellationToken ct)
     {
-        CopyDirectory(srcDir, dstDir);
+        CopyDirectory(srcDir, dstDir, ct);
 
         // The top-level .ini lists `path=` and `path.rel=` pointing at the AVD dir.
         var iniLines = File.ReadAllLines(srcIni)
@@ -272,13 +272,35 @@ public class AvdService
         return line;
     }
 
-    internal static void CopyDirectory(string src, string dst)
+    internal static void CopyDirectory(string src, string dst, CancellationToken ct = default)
     {
         Directory.CreateDirectory(dst);
         foreach (var dir in Directory.EnumerateDirectories(src, "*", SearchOption.AllDirectories))
             Directory.CreateDirectory(Path.Combine(dst, Path.GetRelativePath(src, dir)));
         foreach (var f in Directory.EnumerateFiles(src, "*", SearchOption.AllDirectories))
-            File.Copy(f, Path.Combine(dst, Path.GetRelativePath(src, f)), overwrite: true);
+            CopyFile(f, Path.Combine(dst, Path.GetRelativePath(src, f)), ct);
+    }
+
+    /// <summary>Disk images can take minutes, so those are copied in pieces that a cancel can stop.</summary>
+    private static void CopyFile(string from, string to, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (new FileInfo(from).Length < 64 << 20)
+        {
+            File.Copy(from, to, overwrite: true);
+            return;
+        }
+        using (var source = new FileStream(from, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan))
+        using (var target = new FileStream(to, FileMode.Create, FileAccess.Write, FileShare.None, 1))
+        {
+            var buffer = new byte[4 << 20];
+            for (int read; (read = source.Read(buffer)) > 0;)
+            {
+                ct.ThrowIfCancellationRequested();
+                target.Write(buffer, 0, read);
+            }
+        }
+        File.SetLastWriteTimeUtc(to, File.GetLastWriteTimeUtc(from));
     }
 
     public string? FolderFor(string avdName)

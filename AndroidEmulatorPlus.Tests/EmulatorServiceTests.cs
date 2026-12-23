@@ -97,11 +97,54 @@ public class EmulatorServiceTests
         var pid = process.Id;
         Assert.Equal(new[] { "Pixel" }, emulator.RunningAvdNames);
 
-        emulator.KillAll();
+        await emulator.StopAsync("Pixel", () => Task.FromResult(false), TimeSpan.FromSeconds(30));
         await WaitUntil(() => Process.GetProcesses().All(p => p.Id != pid));
         await Task.Delay(200);
         Assert.Empty(emulator.RunningAvdNames);
         Assert.Empty(errors);
+    }
+
+    [Fact]
+    public async Task An_emulator_that_shuts_down_when_asked_is_not_ended_or_reported()
+    {
+        var log = new ConcurrentQueue<string>();
+        var emulator = new StandInEmulator(LogProblemsTo(log), "/c", "ping -n 30 127.0.0.1 >nul");
+        var process = emulator.Launch("Pixel");
+        var pid = process.Id;
+
+        await emulator.StopAsync("Pixel", async () =>
+        {
+            Assert.Equal(new[] { "Pixel" }, emulator.RunningAvdNames);
+            // It takes a moment to save its state, then exits by itself.
+            await Task.Delay(300);
+            using var self = Process.GetProcessById(pid);
+            self.Kill(entireProcessTree: true);
+            return true;
+        }, TimeSpan.FromSeconds(30));
+
+        Assert.Empty(emulator.RunningAvdNames);
+        Assert.Empty(log);
+    }
+
+    [Fact]
+    public async Task An_emulator_that_ignores_the_request_is_ended_after_the_limit()
+    {
+        var log = new ConcurrentQueue<string>();
+        var emulator = new StandInEmulator(LogProblemsTo(log), "/c", "ping -n 30 127.0.0.1 >nul");
+        var pid = emulator.Launch("Pixel").Id;
+
+        await emulator.StopAsync("Pixel", () => Task.FromResult(true), TimeSpan.FromMilliseconds(500));
+
+        Assert.Empty(emulator.RunningAvdNames);
+        await WaitUntil(() => Process.GetProcesses().All(p => p.Id != pid));
+        Assert.Contains("didn't shut down", Assert.Single(log));
+    }
+
+    private static LogService LogProblemsTo(ConcurrentQueue<string> problems)
+    {
+        var log = new LogService();
+        log.EntryAdded += e => { if (e.Level is LogLevel.Error or LogLevel.Warning) problems.Enqueue(e.Text); };
+        return log;
     }
 
     private static LogService LogErrorsTo(ConcurrentQueue<string> errors)

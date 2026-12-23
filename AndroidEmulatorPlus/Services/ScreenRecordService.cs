@@ -12,7 +12,7 @@ namespace AndroidEmulatorPlus.Services;
 /// Long captures need to be chained externally; this service intentionally does
 /// not work around that limit.
 /// </summary>
-public sealed class ScreenRecordService : IDisposable
+public class ScreenRecordService : IDisposable
 {
     private readonly SdkLocator _sdk;
     private readonly LogService _log;
@@ -40,16 +40,7 @@ public sealed class ScreenRecordService : IDisposable
         var remote = $"/sdcard/aep-rec-{DateTime.Now:yyyyMMdd-HHmmss}.mp4";
         try
         {
-            _proc = ProcessRunner.StartStreaming(
-                _sdk.AdbExe,
-                new[] { "-s", serial, "shell", "screenrecord", remote },
-                onStdOut: line => _log.Detail("screenrecord: " + line),
-                onStdErr: line => _log.Detail("screenrecord: " + line),
-                extraEnv: new Dictionary<string, string?>
-                {
-                    ["MSYS_NO_PATHCONV"] = "1",
-                    ["MSYS2_ARG_CONV_EXCL"] = "*",
-                });
+            _proc = StartRecorder(_sdk.AdbExe, serial, remote);
             _remotePath = remote;
             _serial = serial;
             _log.Info($"Screen recording started → {remote}");
@@ -61,6 +52,19 @@ public sealed class ScreenRecordService : IDisposable
             return null;
         }
     }
+
+    /// <summary>Starts screenrecord on the device. Tests put a stand-in here.</summary>
+    protected virtual ProcessRunner.RunningProcess StartRecorder(string adb, string serial, string remote)
+        => ProcessRunner.StartStreaming(
+            adb,
+            new[] { "-s", serial, "shell", "screenrecord", remote },
+            onStdOut: line => _log.Detail("screenrecord: " + line),
+            onStdErr: line => _log.Detail("screenrecord: " + line),
+            extraEnv: new Dictionary<string, string?>
+            {
+                ["MSYS_NO_PATHCONV"] = "1",
+                ["MSYS2_ARG_CONV_EXCL"] = "*",
+            });
 
     /// <summary>
     /// Stops recording (Ctrl+C semantics on the adb process), waits for the file to
@@ -116,7 +120,9 @@ public sealed class ScreenRecordService : IDisposable
         }
         finally
         {
-            try { await _adb.ShellAsync(serial, $"rm -f {AdbService.ShellQuote(remotePath)}"); } catch { }
+            // Not the caller's token: this also cleans up after a cancel. A frozen emulator mustn't hold it up.
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            try { await _adb.ShellAsync(serial, $"rm -f {AdbService.ShellQuote(remotePath)}", limit.Token); } catch { }
             _remotePath = null;
             _serial = null;
         }

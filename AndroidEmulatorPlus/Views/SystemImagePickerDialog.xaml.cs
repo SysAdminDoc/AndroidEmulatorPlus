@@ -12,18 +12,20 @@ namespace AndroidEmulatorPlus.Views;
 public partial class SystemImagePickerDialog : Window
 {
     private readonly SdkmanagerService _sdkman;
+    private readonly AppLifetime _lifetime;
     private readonly ToastService? _toast;
     private List<string> _all = new();
 
     public string? InstalledPackage { get; private set; }
 
-    public SystemImagePickerDialog(SdkmanagerService sdkman)
+    public SystemImagePickerDialog(SdkmanagerService sdkman, AppLifetime lifetime)
     {
         _sdkman = sdkman;
+        _lifetime = lifetime;
         _toast = App.Services.GetService(typeof(ToastService)) as ToastService;
         InitializeComponent();
         ImagesList.SelectionChanged += (_, _) => InstallButton.IsEnabled = ImagesList.SelectedItem is string;
-        Loaded += async (_, _) => await LoadAsync();
+        Loaded += (_, _) => _lifetime.Track(LoadAsync());
     }
 
     private async Task LoadAsync()
@@ -32,7 +34,7 @@ public partial class SystemImagePickerDialog : Window
         RefreshButton.IsEnabled = false;
         try
         {
-            _all = await _sdkman.ListAvailableSystemImagesAsync();
+            _all = await _sdkman.ListAvailableSystemImagesAsync(_lifetime.Stopping);
             ApplyFilter();
             StatusText.Text = $"{_all.Count} package(s) available.";
         }
@@ -54,20 +56,24 @@ public partial class SystemImagePickerDialog : Window
 
     private void FilterBox_TextChanged(object sender, TextChangedEventArgs e) => ApplyFilter();
 
-    private async void Refresh_Click(object sender, RoutedEventArgs e) => await LoadAsync();
+    private void Refresh_Click(object sender, RoutedEventArgs e) => _lifetime.Track(LoadAsync());
 
-    private async void Licenses_Click(object sender, RoutedEventArgs e)
+    private void Licenses_Click(object sender, RoutedEventArgs e) => _lifetime.Track(AcceptLicensesAsync());
+
+    private async Task AcceptLicensesAsync()
     {
         InstallButton.IsEnabled = false;
         LicensesButton.IsEnabled = false;
         ProgressText.Text = "Accepting SDK licenses…";
-        await _sdkman.AcceptLicensesAsync(new System.Progress<string>(s => ProgressText.Text = s));
+        await _sdkman.AcceptLicensesAsync(new System.Progress<string>(s => ProgressText.Text = s), _lifetime.Stopping);
         ProgressText.Text = "Licenses accepted.";
         LicensesButton.IsEnabled = true;
         InstallButton.IsEnabled = ImagesList.SelectedItem is string;
     }
 
-    private async void Install_Click(object sender, RoutedEventArgs e)
+    private void Install_Click(object sender, RoutedEventArgs e) => _lifetime.Track(InstallAsync());
+
+    private async Task InstallAsync()
     {
         if (ImagesList.SelectedItem is not string pkg) return;
         InstallButton.IsEnabled = false;
@@ -83,11 +89,12 @@ public partial class SystemImagePickerDialog : Window
             ProgressText.Text = $"Installing {pkg}… {update.percent}%  {update.status}";
         });
 
-        var ok = await _sdkman.InstallWithProgressAsync(new[] { pkg }, progress);
+        var ok = await _sdkman.InstallWithProgressAsync(new[] { pkg }, progress, _lifetime.Stopping);
         if (ok)
         {
             _toast?.Show("System image installed", pkg);
             InstalledPackage = pkg;
+            if (!IsVisible) return; // Closed in the meantime.
             DialogResult = true;
             Close();
         }

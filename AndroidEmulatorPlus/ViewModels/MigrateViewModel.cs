@@ -49,12 +49,14 @@ public sealed partial class MigrateViewModel : ObservableObject
     [ObservableProperty] private bool _hasPairingDoctor;
 
     private CancellationTokenSource? _cts;
+    private readonly AppLifetime _lifetime;
     private CancellationTokenSource? _refreshCts;
     private int _refreshGeneration;
     private DateTime _lastDeviceRefresh;
 
-    public MigrateViewModel(AdbService adb, MigrationService mig, DeviceMonitor monitor, ActiveDeviceContext activeDevices, LogService log, CacheDiagnosticsService cache, ToastService toast)
+    public MigrateViewModel(AdbService adb, MigrationService mig, DeviceMonitor monitor, ActiveDeviceContext activeDevices, LogService log, CacheDiagnosticsService cache, ToastService toast, AppLifetime lifetime)
     {
+        _lifetime = lifetime;
         _adb = adb;
         _mig = mig;
         _runner = new MigrationRunner(mig, log);
@@ -68,9 +70,9 @@ public sealed partial class MigrateViewModel : ObservableObject
             var now = DateTime.UtcNow;
             if ((now - _lastDeviceRefresh).TotalSeconds < 2) return;
             _lastDeviceRefresh = now;
-            _ = RefreshAsync();
+            _lifetime.Track(RefreshAsync());
         };
-        _activeDevices.Changed += () => _ = RefreshAsync();
+        _activeDevices.Changed += () => _lifetime.Track(RefreshAsync());
         // C-11: re-measure when other tabs (Apps Export/Import) touch the cache.
         _cache.Changed += () =>
         {
@@ -88,7 +90,7 @@ public sealed partial class MigrateViewModel : ObservableObject
         if (IsBusy) return;
         IsBusy = true;
         StepText = step;
-        using var cts = _cts = new CancellationTokenSource();
+        using var cts = _cts = _lifetime.Link();
         try
         {
             await work(cts.Token);
@@ -168,7 +170,7 @@ public sealed partial class MigrateViewModel : ObservableObject
         var generation = Interlocked.Increment(ref _refreshGeneration);
         try { _refreshCts?.Cancel(); } catch { }
         _refreshCts?.Dispose();
-        _refreshCts = new CancellationTokenSource();
+        _refreshCts = _lifetime.Link();
         var ct = _refreshCts.Token;
 
         var phone = _activeDevices.ResolveOnlinePhone(_monitor.Current);
@@ -211,7 +213,7 @@ public sealed partial class MigrateViewModel : ObservableObject
             // parallel adb shells flood the bridge. The generation guard prevents
             // stale probes from mutating rows after a newer refresh.
             var snapshot = Packages.ToList();
-            _ = Task.Run(() => ProbeAllowBackupAsync(phone.Serial, snapshot, generation, ct), ct);
+            _lifetime.Track(Task.Run(() => ProbeAllowBackupAsync(phone.Serial, snapshot, generation, ct), ct));
         }
         catch (OperationCanceledException) { }
     }

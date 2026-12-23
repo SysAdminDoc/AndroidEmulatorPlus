@@ -10,11 +10,13 @@ public partial class SettingsDialog : Window
 {
     private readonly SettingsService _settings;
     private readonly UpdateService _updates;
+    private readonly AppLifetime _lifetime;
 
-    public SettingsDialog(SettingsService settings, UpdateService updates)
+    public SettingsDialog(SettingsService settings, UpdateService updates, AppLifetime lifetime)
     {
         _settings = settings;
         _updates = updates;
+        _lifetime = lifetime;
         InitializeComponent();
         // Bind the current values into controls (without two-way binding so Cancel is meaningful).
         foreach (ComboBoxItem item in ThemeBox.Items)
@@ -80,11 +82,11 @@ public partial class SettingsDialog : Window
 
     private void Cancel_Click(object sender, RoutedEventArgs e) { DialogResult = false; Close(); }
 
-    private async void CheckUpdates_Click(object sender, RoutedEventArgs e)
-        => await RunUpdateCheckAsync(restart: false);
+    private void CheckUpdates_Click(object sender, RoutedEventArgs e)
+        => _lifetime.Track(RunUpdateCheckAsync(restart: false));
 
-    private async void RestartForUpdate_Click(object sender, RoutedEventArgs e)
-        => await RunUpdateCheckAsync(restart: true);
+    private void RestartForUpdate_Click(object sender, RoutedEventArgs e)
+        => _lifetime.Track(RunUpdateCheckAsync(restart: true));
 
     private async Task RunUpdateCheckAsync(bool restart)
     {
@@ -95,8 +97,13 @@ public partial class SettingsDialog : Window
             : "Checking for updates...";
         try
         {
-            var result = await _updates.CheckAndDownloadAsync(restart);
+            var result = await _updates.CheckAndDownloadAsync(restart, _lifetime.Stopping);
             UpdateStatusText.Text = result.Message;
+            if (!result.Restarting) return;
+            // The updater waits for the app to exit.
+            var main = Owner;
+            Close();
+            main?.Close();
         }
         finally
         {
@@ -105,7 +112,9 @@ public partial class SettingsDialog : Window
         }
     }
 
-    private async void FeedHealth_Click(object sender, RoutedEventArgs e)
+    private void FeedHealth_Click(object sender, RoutedEventArgs e) => _lifetime.Track(CheckFeedHealthAsync());
+
+    private async Task CheckFeedHealthAsync()
     {
         FeedHealthButton.IsEnabled = false;
         FeedHealthText.Visibility = Visibility.Visible;
@@ -113,7 +122,7 @@ public partial class SettingsDialog : Window
         try
         {
             var appVer = typeof(UpdateService).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
-            var health = await _updates.ValidateFeedAsync(appVer);
+            var health = await _updates.ValidateFeedAsync(appVer, _lifetime.Stopping);
             FeedHealthText.Foreground = health.Ok
                 ? FindResource("GreenBrush") as System.Windows.Media.Brush ?? Foreground
                 : FindResource("RedBrush") as System.Windows.Media.Brush ?? Foreground;

@@ -119,6 +119,15 @@ All notable changes to this project will be documented here. Format follows [Kee
   without root until you root it again.
 - `--headless --root` exits with 1 when the emulator doesn't end up rooted.
 - What `--headless` prints now shows up in the terminal you start it from.
+- Closing the app stops what it's still doing and waits for the cleanup, so a
+  canceled restore or download doesn't leave half its files behind. A screen
+  recording that's still running is saved first.
+- Emulators you started from the app are asked to shut down when you close it,
+  which lets them save their state. They used to be killed on the spot. One that
+  doesn't answer within 30 seconds is still ended.
+- An app update is installed only after everything else has stopped.
+- Duplicating a large AVD no longer freezes the window, and closing the app stops
+  the copy and removes what was copied so far.
 
 ## [0.2.8] — 2026-08-11
 
