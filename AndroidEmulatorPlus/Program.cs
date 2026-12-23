@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Windows;
 using Velopack;
 
@@ -15,6 +16,8 @@ internal static class Program
 
         if (args.Any(a => a.Equals("--headless", StringComparison.OrdinalIgnoreCase)))
         {
+            // A Windows app gets no console of its own. Unless the output goes to a file or a pipe, use the terminal's.
+            if (GetFileType(GetStdHandle(StdOutput)) == 0) AttachConsole(ParentProcess);
             var code = HeadlessRunner.RunAsync(args).GetAwaiter().GetResult();
             Environment.Exit(code);
             return;
@@ -24,4 +27,10 @@ internal static class Program
         app.InitializeComponent();
         app.Run();
     }
+
+    private const int StdOutput = -11, ParentProcess = -1;
+
+    [DllImport("kernel32.dll")] private static extern IntPtr GetStdHandle(int handle);
+    [DllImport("kernel32.dll")] private static extern uint GetFileType(IntPtr file);
+    [DllImport("kernel32.dll")] private static extern bool AttachConsole(int processId);
 }

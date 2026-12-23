@@ -59,6 +59,12 @@ public sealed class HeadlessRunner
             return 2;
         }
 
+        if (opts is { TargetAvd: null, CreateAvd: null } && (opts.Root || opts.InstallApks.Count > 0))
+        {
+            Console.Error.WriteLine("--root and --install-apps need --avd or --create-avd.");
+            return 2;
+        }
+
         sdk.Refresh();
         if (!sdk.IsReady)
         {
@@ -67,11 +73,13 @@ public sealed class HeadlessRunner
         }
 
         var avdSvc = sp.GetRequiredService<AvdService>();
-        var emuSvc = sp.GetRequiredService<EmulatorService>();
         var adb = sp.GetRequiredService<AdbService>();
 
         if (opts.Migrate)
             return await RunMigrateLegAsync(sp.GetRequiredService<MigrationService>(), adb, log, opts.Phone!, opts.Emulator!, opts.Package!, opts.Leg!, opts.ForceNoBackup);
+
+        if (opts.Launch is not null)
+            return await RunLaunchAsync(sp.GetRequiredService<EmulatorService>(), opts.Launch, EmulatorService.FailedLaunchWindow);
 
         if (opts.CreateAvd is not null)
         {
@@ -91,75 +99,8 @@ public sealed class HeadlessRunner
 
         if (targetAvd is not null && (opts.Root || opts.InstallApks.Count > 0))
         {
-            log.Info($"Launching AVD '{targetAvd}'...");
-            emuSvc.Launch(targetAvd, coldBoot: true);
-
-            log.Info("Waiting for emulator boot...");
-            var emu = await FindTargetEmulatorAsync(adb, targetAvd);
-            var deadline = DateTime.UtcNow.AddMinutes(3);
-            while (emu is null && DateTime.UtcNow < deadline)
-            {
-                await Task.Delay(3000);
-                emu = await FindTargetEmulatorAsync(adb, targetAvd);
-            }
-            if (emu is null)
-            {
-                Console.Error.WriteLine("Emulator did not appear within 3 minutes.");
-                return 1;
-            }
-            var booted = await adb.WaitForBootAsync(emu.Serial, TimeSpan.FromMinutes(3));
-            if (!booted)
-            {
-                Console.Error.WriteLine("Emulator did not finish booting.");
-                return 1;
-            }
-            log.Success($"Emulator booted: {emu.Serial}");
-
-            if (opts.Root)
-            {
-                log.Info("Rooting...");
-                var rootSvc = sp.GetRequiredService<RootService>();
-                var ramdisk = rootSvc.FindRamdiskFor(targetAvd);
-                if (ramdisk is null)
-                {
-                    Console.Error.WriteLine("Ramdisk not found for this AVD.");
-                    return 1;
-                }
-                var rel = rootSvc.RelativeRamdiskPath(ramdisk);
-                if (rel is null)
-                {
-                    Console.Error.WriteLine("Cannot resolve relative ramdisk path.");
-                    return 1;
-                }
-                var orig = ramdisk + ".original";
-                if (!System.IO.File.Exists(orig)) System.IO.File.Copy(ramdisk, orig);
-                var progress = new Progress<string>(s => log.Info(s));
-                var ok = await rootSvc.PatchAsync(rel, progress, l => log.Detail(l), CancellationToken.None);
-                if (!ok)
-                {
-                    Console.Error.WriteLine("Root patching failed.");
-                    return 1;
-                }
-                log.Success("Ramdisk patched.");
-            }
-
-            if (opts.InstallApks.Count > 0)
-            {
-                foreach (var apk in opts.InstallApks)
-                {
-                    if (!System.IO.File.Exists(apk))
-                    {
-                        log.Warning($"APK not found: {apk}");
-                        continue;
-                    }
-                    log.Info($"Installing {apk}...");
-                    var r = await adb.InstallAsync(emu.Serial, new[] { apk });
-                    if (r.Success || r.Combined.Contains("Success"))
-                        log.Success($"Installed {System.IO.Path.GetFileName(apk)}");
-                    else
-                        log.Warning($"Install failed: {r.Combined.Trim()}");
-                }
-            }
+            var exit = await RunAvdAsync(sp.GetRequiredService<RootService>(), adb, log, targetAvd, opts.Root, opts.InstallApks);
+            if (exit != 0) return exit;
         }
 
         log.Success("Headless run complete.");
@@ -205,20 +146,59 @@ public sealed class HeadlessRunner
         return 1;
     }
 
-    private static async Task<Models.Device?> FindTargetEmulatorAsync(AdbService adb, string avdName)
+    /// <summary>Starts an AVD the way the app does. 1 when it didn't start or stopped again right away.</summary>
+    public static async Task<int> RunLaunchAsync(EmulatorService emulator, string avd, TimeSpan watch)
     {
-        var emulators = (await adb.ListDevicesAsync())
-            .Where(static d => d.IsEmulator && d.IsOnline)
-            .ToList();
-        if (emulators.Count == 1) return emulators[0];
-        if (emulators.Count == 0) return null;
-
-        foreach (var emulator in emulators)
+        try { emulator.Launch(avd); }
+        catch (Exception ex)
         {
-            if (string.Equals(await adb.AvdNameForSerialAsync(emulator.Serial), avdName, StringComparison.OrdinalIgnoreCase))
-                return emulator;
+            Console.Error.WriteLine($"'{avd}' didn't start: {ex.Message}");
+            return 1;
         }
-        return null;
+        var deadline = DateTime.UtcNow + watch;
+        while (emulator.RunningAvdNames.Contains(avd, StringComparer.OrdinalIgnoreCase))
+        {
+            if (DateTime.UtcNow > deadline) return 0;
+            await Task.Delay(200);
+        }
+        await Task.Delay(200); // The reason is written to the log right after it left the list.
+        return 1;
+    }
+
+    /// <summary>
+    /// Starts the AVD if it isn't running, roots it if asked, then installs the APKs. 1 when it didn't start or `su` didn't
+    /// answer as root.
+    /// </summary>
+    public static async Task<int> RunAvdAsync(RootService root, AdbService adb, LogService log, string avd, bool rootIt, IReadOnlyList<string> apks)
+    {
+        try
+        {
+            var status = new Progress<string>(s => log.Info(s));
+            var rooted = rootIt && await root.RootAsync(avd, newerMagisk: null, status, l => log.Detail(l), download: null, CancellationToken.None);
+            var emu = await root.BootAsync(avd, status, CancellationToken.None);
+            foreach (var apk in apks)
+            {
+                if (!System.IO.File.Exists(apk))
+                {
+                    log.Warning($"APK not found: {apk}");
+                    continue;
+                }
+                log.Info($"Installing {apk}...");
+                var r = await adb.InstallAsync(emu.Serial, new[] { apk });
+                if (r.Success || r.Combined.Contains("Success"))
+                    log.Success($"Installed {System.IO.Path.GetFileName(apk)}");
+                else
+                    log.Warning($"Install failed: {r.Combined.Trim()}");
+            }
+            if (!rootIt || rooted) return 0;
+            Console.Error.WriteLine($"'{avd}' started with Magisk, but su doesn't answer as root yet. {RootService.NextStep(RootService.TestedMagisk)}");
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            return 1;
+        }
     }
 
     private static void PrintUsage()
@@ -231,6 +211,7 @@ public sealed class HeadlessRunner
               --image <path>         System image package (default: android-35 Google Play x86_64)
               --device <profile>     Device profile (default: pixel_7)
               --avd <name>           Target an existing AVD (for --root / --install-apps)
+              --launch <name>        Start an AVD and return. This is what desktop shortcuts use
               --root                 Root the AVD with Magisk after creating/launching
               --install-apps <apks>  Install one or more APK files (space-separated, must be last)
               --migrate              Copy one app leg from a phone to an emulator. Needs:
@@ -250,6 +231,7 @@ public sealed class HeadlessRunner
         public string? Image;
         public string? Device;
         public string? TargetAvd;
+        public string? Launch;
         public bool Root;
         public bool Migrate;
         public string? Phone;
@@ -283,6 +265,9 @@ public sealed class HeadlessRunner
                     break;
                 case "--avd":
                     if (i + 1 < args.Length) opts.TargetAvd = args[++i];
+                    break;
+                case "--launch":
+                    if (i + 1 < args.Length) opts.Launch = args[++i];
                     break;
                 case "--root":
                     opts.Root = true;

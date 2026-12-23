@@ -79,6 +79,9 @@ public sealed class HashVerificationService
             : null;
     }
 
+    /// <summary>The hash this app's manifest lists for a Magisk APK, or null.</summary>
+    public string? ExpectedMagisk(string assetName) => NormalizeSha256Digest(_magisk.GetValueOrDefault(assetName));
+
     public HashCheck VerifyMagisk(string assetName, string filePath)
         => Verify(_magisk, assetName, filePath, "Magisk APK");
 

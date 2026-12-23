@@ -52,7 +52,7 @@ pills:
 |---|---|
 | **① Install / SDK** | Detect Android SDK at standard locations. Download the command-line tools (~150 MB) with visible progress, HTTP Range resume, and SHA-256 verification, then lay them out at `cmdline-tools/latest`. Accept all SDK licenses in one click. Run `emulator -accel-check` with one-click remediation links on failure. Check and update managed SDK packages (`emulator`, `platform-tools`, installed system images). Surface the rolling `crash.log` tail. |
 | **② AVDs** | List existing AVDs with badge / running state. Launch / Cold Boot / Stop / "Launch with options…" (cold/wipe/headless/`-http-proxy`/`-dns-server`/cameras). Per-AVD overflow: Show on disk, Rename, Duplicate, Snapshots, Desktop shortcut, Delete (with confirm). Create from any installed system image. "Browse online…" runs `sdkmanager --list` to install new images on demand. |
-| **③ Root** | Patch the AVD's `ramdisk.img` with the latest Magisk via [rootAVD](https://gitlab.com/newbit/rootAVD) (revision-pinned). GitHub `digest` field is cross-checked against the in-tree manifest for supply-chain defense in depth. Magisk shell-policy persistence so `adb shell su` is headless thereafter. Inline "Launch & root" CTA if no emulator is attached. "Dry run (LISTONLY)" preview. **Modules…** sub-dialog installs Shamiko / LSPosed / PlayIntegrityFork / Tricky Store / Zygisk Detach (or arbitrary local `.zip`). Security-testing actions install a Burp/mitmproxy CA into the Magisk-backed system trust store and deploy/stop `frida-server` for the attached rooted emulator. |
+| **③ Root** | Root one AVD with Magisk v30.7 through [rootAVD](https://gitlab.com/newbit/rootAVD). The app starts the AVD if it isn't running, patches a copy of its `ramdisk.img`, restarts it and checks that `su` answers as root. The copy goes into that AVD's folder, so the SDK's system image and the other AVDs that use it stay as they are. A newer Magisk is a separate choice that shows its release notes first. "Un-root" deletes the copy. "Dry run" says what would happen. Once `su` works, "Verify and persist policy" lets adb use it without asking again. **Modules…** sub-dialog installs Shamiko / LSPosed / PlayIntegrityFork / Tricky Store / Zygisk Detach (or arbitrary local `.zip`). Security-testing actions install a Burp/mitmproxy CA into the Magisk-backed system trust store and deploy/stop `frida-server` for the attached rooted emulator. |
 | **④ Migrate from Phone** | Detects a USB or Wi-Fi-paired phone (`adb pair` flow built in). Lists user packages with a "No backup" pill for apps that declared `android:allowBackup="false"` and "Backup unknown" when that couldn't be read. Pulls each APK (split-aware), installs on the emulator, then `tar`s `/data/data/<pkg>` over with UID remap + `restorecon`. Optional passes for `/sdcard/Android/data/<pkg>` and `/sdcard/Android/obb/<pkg>`. Force-stop the source app on the phone first to avoid torn SQLite DBs. Phone-side tar flavor is auto-detected (toybox vs. find-prune fallback). |
 | **⑤ Apps / Debloat** | Inventory installed apps (include system / disabled toggles, per-row tag pill). Apksigner signature verification before install with a cert-mismatch warning vs. the installed package. Multi-select uninstall or "Disable for user 0" (reversible). Drag-and-drop install for `.apk` / `.apks` / `.xapk` / `.apkm` (bundles auto-extracted, base APK ordered first, OBBs pushed). JSON-driven debloat presets (Google / Samsung / Pixel / Xiaomi / OnePlus / Motorola / Huawei / Nothing); override at `%LOCALAPPDATA%\AndroidEmulatorPlus\presets\bloat.json`. Per-app data export → ZIP and Import from ZIP for cold archival. Compute per-app data size on demand (`du -sb /data/data/<pkg>`). |
 | **⑥ Configure** | Edit `config.ini`: RAM / vCPUs / disk size / fastboot flags. Screen preset picker (Pixel 7 through Pixel 10 Pro Fold / Tablet / Fold / Nexus / TV). GPU mode picker (`hw.gpu.mode`: auto / host / software / lavapipe / swiftshader / swangle) with inline guidance for VM / RDP scenarios. Only the settings you change are written. Resize the data disk: wiping gives Android the new size (typed `WIPE` confirmation that lists every image and snapshot to be deleted, and everything is put back if a step fails), and resizing the file alone with `qemu-img` keeps your data. |
@@ -134,7 +134,7 @@ is represented by Git commits, tags, GitHub Releases, and this README.
 1. ① Install   →  ensures SDK + cmdline-tools + licenses
 2. ② AVDs      →  Browse online… → install a Google Play system image
                   → Create "MyEmulator" → Launch → let Play Store sign in
-3. ③ Root      →  Root with latest Magisk → Cold Boot → Verify
+3. ③ Root      →  Root with Magisk → finish the setup in the Magisk app → Verify
                   → Modules → Shamiko + LSPosed → CA cert / Frida if needed
 4. ④ Migrate   →  pair phone → pick packages → Start (3-10 minutes)
 5. ⑤ Apps      →  Verify signatures on, drop APKs to install,
@@ -143,6 +143,22 @@ is represented by Git commits, tags, GitHub Releases, and this README.
 7. ⑦ Logcat    →  watch for app errors during/after migration
 8. ⑧ Console   →  spoof GPS / battery / network for testing
 ```
+
+## Rooted AVDs start from this app
+
+Root belongs to the AVD, not to the system image, so the AVD has to start with
+its own ramdisk. This app and the desktop shortcuts it makes do that for you
+(make a new shortcut if yours came from an older version). From a script, use
+`AndroidEmulatorPlus.exe --headless --launch MyEmulator`. Android Studio
+doesn't know about that ramdisk, so an AVD it cold boots comes up without root.
+Your data stays the same either way.
+
+After an update of the system image, the AVD starts without root and the app
+tells you to root it again. If an older version of this app patched the system
+image itself, choose "Un-root" once to put the original back.
+
+`AndroidEmulatorPlus.exe --headless --avd MyEmulator --root` does the same from
+the command line. It exits with 1 when `su` doesn't answer as root at the end.
 
 ## Retry one part of a migration from the command line
 
@@ -162,17 +178,15 @@ the part belongs to your last migration, its receipt is updated too.
 
 Every binary downloaded by this app is hash-verified before use:
 
-- **Magisk APK** — GitHub Releases API publishes a per-asset SHA-256
-  `digest` field. AndroidEmulatorPlus cross-checks the downloaded file
-  against that digest **and** against an in-tree manifest at
-  `Resources/known-hashes.json` (curated, updated per release). Mismatch
-  on either tier hard-fails and deletes the partial download.
-- **Android command-line tools ZIP** — verified against the same in-tree
-  manifest. Trust-on-first-use logging for unknown URLs / Magisk tags. Large
-  downloads keep a `.download` sibling and resume with HTTP Range when the
-  server supports it.
-- **rootAVD bash script** — `git clone` pins a verified SHA
-  (`RootService.RootAvdPinnedRef`). `master` is no longer trusted blindly.
+- **Magisk APK**: v30.7, the version this app was tested with, has to match the
+  SHA-256 in `Resources/known-hashes.json`. A newer version you pick yourself has
+  to match the SHA-256 GitHub lists for it. After patching, the app also checks
+  that rootAVD used that same file.
+- **Android command-line tools ZIP**: checked against the same list. For a URL
+  that isn't on it yet, the hash is logged. Large downloads keep a `.download`
+  file and pick up where they stopped when the server supports it.
+- **rootAVD script**: downloaded at one fixed commit and compared with the
+  SHA-256 in the app before every run. If it differs, nothing runs.
 - **APK signatures** — pre-install verification via `apksigner verify
   --print-certs`. When `aapt2` is available, the signer cert is also
   cross-checked against the installed package's cert; mismatch raises a
@@ -185,8 +199,9 @@ The app only reaches out to:
 
 - `https://dl.google.com/android/repository/…` — Android command-line tools ZIP.
 - `https://developer.android.com/studio` — to discover the current cmdline-tools URL.
-- `https://api.github.com/repos/topjohnwu/Magisk/…` — to discover the latest Magisk release.
-- `https://gitlab.com/newbit/rootAVD.git` — `git clone` of the patcher.
+- `https://github.com/topjohnwu/Magisk/releases/…`: the Magisk APK, when you root an AVD.
+- `https://api.github.com/repos/topjohnwu/Magisk/…`: only when you look for a newer Magisk.
+- `https://gitlab.com/newbit/rootAVD/…`: the rootAVD script, when you root an AVD.
 - `https://github.com/<module-author>/<repo>/releases/latest` — only if you
   install a Magisk module from the curated catalog.
 - `https://github.com/SysAdminDoc/AndroidEmulatorPlus/releases` — installed
@@ -205,7 +220,8 @@ Settings dialog has a "no telemetry" reminder card.
 | `%LOCALAPPDATA%\AndroidEmulatorPlus\settings.json` | Theme, SDK root override, media dir, HTTP proxy, auto-scrcpy, update checks, wizard-seen |
 | `%LOCALAPPDATA%\AndroidEmulatorPlus\logs\app-YYYYMMDD.log` | Rolling daily log mirror (kept 14 days) |
 | `%LOCALAPPDATA%\AndroidEmulatorPlus\crash.log` | Unhandled-exception trace |
-| `%LOCALAPPDATA%\AndroidEmulatorPlus\cache\` | rootAVD clone + downloaded Magisk APK |
+| `%LOCALAPPDATA%\AndroidEmulatorPlus\cache\` | Downloaded rootAVD script and Magisk APK |
+| `<AVD folder>\magisk\` | The patched ramdisk of a rooted AVD, how it was made and what `su` answered |
 | `%LOCALAPPDATA%\AndroidEmulatorPlus\transfer\` | Per-package tarballs during migration |
 | `%LOCALAPPDATA%\AndroidEmulatorPlus\presets\bloat.json` | User-override debloat presets (optional) |
 | `%LOCALAPPDATA%\AndroidEmulatorPlus\presets\magisk-modules.json` | User-override Magisk module catalog (optional) |

@@ -47,7 +47,7 @@
                     <StackPanel>
                         <TextBlock Style="{StaticResource SectionHeader}" Text="3. Root (optional)"/>
                         <TextBlock Foreground="{DynamicResource SubtextBrush}" TextWrapping="Wrap">
-                            Launch the AVD, then click "Root with Latest Magisk" on the Root tab. The Verify + Persist Policy button persists Magisk's shell→allow policy so future `adb shell su` calls don't trigger the dialog. Skip this step if you just want a vanilla emulator.
+                            Pick the AVD on the Root page and choose "Root with Magisk". It starts the AVD if needed, patches it and restarts it. Then open the Magisk app in the emulator to finish its setup, and choose "Verify and persist policy" so adb can use root without asking again. Skip this if you don't need root.
                         </TextBlock>
                         <Button Content="Go to Root" Style="{StaticResource FlatButton}" HorizontalAlignment="Left" Margin="0,10,0,0" Click="GoToRoot_Click" AutomationProperties.Name="Go to Root tab"/>
                     </StackPanel>

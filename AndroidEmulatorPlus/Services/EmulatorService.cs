@@ -36,7 +36,8 @@ public class EmulatorService
         string? DnsServer = null,
         string? FrontCamera = null,
         string? BackCamera = null,
-        string? GpuMode = null);
+        string? GpuMode = null,
+        string? Ramdisk = null);
 
     public Process Launch(string avdName, bool coldBoot = false, bool wipeData = false)
         => Launch(avdName, new LaunchOptions(ColdBoot: coldBoot, WipeData: wipeData));
@@ -56,6 +57,7 @@ public class EmulatorService
         if (!string.IsNullOrWhiteSpace(opt.FrontCamera)) { args.Add("-camera-front"); args.Add(opt.FrontCamera!); }
         if (!string.IsNullOrWhiteSpace(opt.BackCamera)) { args.Add("-camera-back"); args.Add(opt.BackCamera!); }
         if (!string.IsNullOrWhiteSpace(opt.GpuMode)) { args.Add("-gpu"); args.Add(opt.GpuMode!); }
+        if (!string.IsNullOrWhiteSpace(opt.Ramdisk)) { args.Add("-ramdisk"); args.Add(opt.Ramdisk!); }
         return args;
     }
 
@@ -64,6 +66,13 @@ public class EmulatorService
         if (!AvdService.IsSafeAvdName(avdName))
             throw new InvalidOperationException("Invalid AVD name.");
         if (!opt.WipeData && _sdk.AvdHome is { } home) KeepUsedDisk(avdName, System.IO.Path.Combine(home, avdName + ".avd"));
+        if (_sdk.AvdHome is { } avds)
+        {
+            var root = AvdRoot.ForLaunch(_sdk.SdkRoot, System.IO.Path.Combine(avds, avdName + ".avd"));
+            if (root.Outdated)
+                _log.Warning($"'{avdName}' starts without root. Its system image has changed since it was rooted, or its patched ramdisk is missing or damaged. Root it again on the Root page.");
+            opt = opt with { Ramdisk = root.Ramdisk, ColdBoot = opt.ColdBoot || root.ColdBoot };
+        }
         var args = BuildArguments(avdName, opt);
         var flagSummary = string.Join(" ", args.Skip(2));
         _log.Info($"Launching emulator '{avdName}' {flagSummary}".TrimEnd());

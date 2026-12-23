@@ -95,6 +95,30 @@ All notable changes to this project will be documented here. Format follows [Kee
   image is missing instead of treating the AVD as empty.
 - A new disk for Android 7 or later gets at least 6 GB. The emulator makes no
   smaller one.
+- Rooting changes only the AVD you pick. The patched ramdisk is kept in that
+  AVD's own folder, so the system image and the other AVDs that share it stay
+  as they were. Un-root deletes that copy. If an older version of the app
+  patched the shared image, Un-root puts the original back.
+- A rooted AVD has root when you start it from this app or from its desktop
+  shortcut. Android Studio starts the same AVD without root.
+- Desktop shortcuts start the AVD through this app, so make a new one if yours
+  is from an older version. `--headless --launch <name>` does the same from a
+  script.
+- Rooting uses Magisk v30.7, the version this app was tested with. You can look
+  for a newer release, read what changed in it and pick it yourself.
+- The rootAVD script and the Magisk download have their SHA-256 checked every
+  time they're used. A damaged ramdisk, or one without Magisk in it, is never
+  used.
+- Rooting restarts the AVD and checks that `su` answers as root before it says
+  it worked. If Magisk still has to ask you for permission, you're told what to
+  tap.
+- With several emulators running, rooting works on the AVD you chose and no
+  longer on whichever one answers first. Verify and "Modules..." use that AVD
+  too, and the choice stays when the device list changes.
+- When a system image gets an update, the app warns that the rooted AVD starts
+  without root until you root it again.
+- `--headless --root` exits with 1 when the emulator doesn't end up rooted.
+- What `--headless` prints now shows up in the terminal you start it from.
 
 ## [0.2.8] — 2026-08-11
 

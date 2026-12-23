@@ -273,7 +273,7 @@ public class AdbService
         try { await RawAsync(new[] { "start-server" }, ct); } catch { }
     }
 
-    public Task<ProcessResult> EmuKillAsync(string serial, CancellationToken ct = default)
+    public virtual Task<ProcessResult> EmuKillAsync(string serial, CancellationToken ct = default)
         => ProcessRunner.RunAsync(_sdk.AdbRequired,
             new[] { "-s", serial, "emu", "kill" },
             extraEnv: NoPathConv, ct: ct);
@@ -346,9 +346,12 @@ public class AdbService
         // The property name varies slightly across emulator versions; try both.
         foreach (var prop in new[] { "ro.kernel.qemu.avd_name", "ro.boot.qemu.avd_name" })
         {
+            // An emulator that hangs while it shuts down still takes the call and never answers.
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(TimeSpan.FromSeconds(10));
             try
             {
-                var r = await ShellAsync(serial, $"getprop {prop}", ct);
+                var r = await ShellAsync(serial, $"getprop {prop}", limit.Token);
                 var v = r.StdOut.Trim();
                 if (!string.IsNullOrEmpty(v)) return v;
             }
@@ -357,4 +360,12 @@ public class AdbService
         return null;
     }
 
+    /// <summary>The online emulator that runs this AVD, or null.</summary>
+    public async Task<Device?> EmulatorForAvdAsync(string avdName, CancellationToken ct = default)
+    {
+        foreach (var emulator in (await ListDevicesAsync(ct)).Where(static d => d.IsEmulator && d.IsOnline))
+            if (string.Equals(await AvdNameForSerialAsync(emulator.Serial, ct), avdName, StringComparison.OrdinalIgnoreCase))
+                return emulator;
+        return null;
+    }
 }

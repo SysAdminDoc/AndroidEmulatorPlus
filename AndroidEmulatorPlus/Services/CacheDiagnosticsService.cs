@@ -74,7 +74,7 @@ public sealed class CacheDiagnosticsService
 
     /// <summary>
     /// Deletes contents of <see cref="TransferDir"/> and <see cref="BundleDir"/>.
-    /// Leaves the rootAVD/Magisk cache alone because re-cloning is expensive.
+    /// Leaves the rootAVD/Magisk cache alone because downloading it again takes a while.
     /// Returns the number of bytes freed.
     /// </summary>
     public long ClearTransfer()
@@ -87,13 +87,13 @@ public sealed class CacheDiagnosticsService
         return before;
     }
 
-    /// <summary>Deletes the rootAVD git clone and Magisk download (cache/).</summary>
+    /// <summary>Deletes the downloaded rootAVD script and Magisk (cache/).</summary>
     public long ClearRootCache()
     {
         var before = MeasureFolder(RootAvdDir);
         TryDelete(RootAvdDir);
         Directory.CreateDirectory(RootAvdDir);
-        _log.Info($"Root cache cleared ({Human(before)}). Next root flow will re-clone rootAVD + re-download Magisk.");
+        _log.Info($"Root cache cleared ({Human(before)}). The next root run downloads rootAVD and Magisk again.");
         NotifyChanged();
         return before;
     }
@@ -107,7 +107,8 @@ public sealed class CacheDiagnosticsService
             // Fall back to file-by-file (e.g. when an emulator process still has a handle).
             foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
             {
-                try { File.Delete(f); } catch { }
+                // Earlier versions kept a git clone here, and git marks its files read-only.
+                try { File.SetAttributes(f, FileAttributes.Normal); File.Delete(f); } catch { }
             }
             foreach (var d in Directory.EnumerateDirectories(dir, "*", SearchOption.AllDirectories).OrderByDescending(p => p.Length))
             {

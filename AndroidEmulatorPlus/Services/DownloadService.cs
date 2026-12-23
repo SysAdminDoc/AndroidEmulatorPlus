@@ -109,7 +109,7 @@ public sealed class DownloadService : IDisposable
         return await resp.Content.ReadAsStringAsync(ct);
     }
 
-    public sealed record MagiskAsset(string Tag, string Url, string? GitHubDigestSha256);
+    public sealed record MagiskAsset(string Tag, string Url, string? GitHubDigestSha256, string Notes = "");
 
     /// <summary>
     /// Returns metadata for the canonical Magisk APK asset in the latest GitHub release.
@@ -124,6 +124,7 @@ public sealed class DownloadService : IDisposable
             var json = await FetchTextAsync("https://api.github.com/repos/topjohnwu/Magisk/releases/latest", ct);
             using var doc = JsonDocument.Parse(json);
             var tag = doc.RootElement.GetProperty("tag_name").GetString() ?? "";
+            var notes = doc.RootElement.TryGetProperty("body", out var body) ? body.GetString() ?? "" : "";
             foreach (var asset in doc.RootElement.GetProperty("assets").EnumerateArray())
             {
                 var name = asset.GetProperty("name").GetString() ?? "";
@@ -137,7 +138,7 @@ public sealed class DownloadService : IDisposable
                     string? digest = null;
                     if (asset.TryGetProperty("digest", out var dProp) && dProp.ValueKind == JsonValueKind.String)
                         digest = HashVerificationService.NormalizeSha256Digest(dProp.GetString());
-                    return new MagiskAsset(tag, url, digest);
+                    return new MagiskAsset(tag, url, digest, notes);
                 }
             }
         }
