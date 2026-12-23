@@ -22,6 +22,10 @@ public sealed partial class AvdViewModel : ObservableObject
     private readonly AvdTemplateService _templates;
     private readonly HandoffExportService _handoff;
     private readonly RecipeService _recipes;
+    private readonly AvdUseService _use;
+
+    /// <summary>How long an emulator gets to save its state after Stop.</summary>
+    private static readonly TimeSpan StopLimit = TimeSpan.FromSeconds(60);
 
     public ObservableCollection<Avd> Avds { get; } = new();
     [ObservableProperty] private Avd? _selected;
@@ -56,8 +60,9 @@ public sealed partial class AvdViewModel : ObservableObject
     };
 
     public AvdViewModel(AvdService avds, EmulatorService emu, AdbService adb,
-        DeviceMonitor monitor, ActiveDeviceContext activeDevices, LogService log, SdkLocator sdk, SdkmanagerService sdkman, SnapshotService snapshots, AvdTemplateService templates, HandoffExportService handoff, RecipeService recipes, AppLifetime lifetime)
+        DeviceMonitor monitor, ActiveDeviceContext activeDevices, LogService log, SdkLocator sdk, SdkmanagerService sdkman, SnapshotService snapshots, AvdTemplateService templates, HandoffExportService handoff, RecipeService recipes, AvdUseService use, AppLifetime lifetime)
     {
+        _use = use;
         _lifetime = lifetime;
         _avds = avds;
         _emu = emu;
@@ -72,6 +77,16 @@ public sealed partial class AvdViewModel : ObservableObject
         _handoff = handoff;
         _recipes = recipes;
         _monitor.Changed += _ => _lifetime.Track(RefreshRunningStateAsync());
+        _emu.Changed += () =>
+        {
+            if (System.Windows.Application.Current?.Dispatcher is { } d) _ = d.BeginInvoke(Refresh);
+            else Refresh();
+        };
+
+        void Refresh()
+        {
+            if (!_lifetime.Stopping.IsCancellationRequested) _lifetime.Track(RefreshRunningStateAsync());
+        }
     }
 
     [RelayCommand]
@@ -150,14 +165,21 @@ public sealed partial class AvdViewModel : ObservableObject
     private async Task RefreshRunningStateAsync()
     {
         var gen = Interlocked.Increment(ref _runningStateGeneration);
+        foreach (var a in Avds)
+        {
+            var started = _emu.IsStarted(a.Name);
+            // Its emulator has exited, so the serial means nothing anymore, even if adb still lists it for a moment.
+            if (a.IsStarted && !started) a.RunningSerial = null;
+            a.IsStarted = started;
+        }
         try
         {
-            var emus = _monitor.Current.Where(d => d.IsEmulator && d.IsOnline).ToList();
+            var emus = _monitor.Current.Where(d => d.IsEmulator).ToList();
             var serialByAvd = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var d in emus)
             {
                 if (gen != _runningStateGeneration) return;
-                var name = await _adb.AvdNameForSerialAsync(d.Serial);
+                var name = await _adb.AvdNameForSerialAsync(d.Serial, _lifetime.Stopping);
                 if (!string.IsNullOrEmpty(name)) serialByAvd[name] = d.Serial;
             }
             if (gen != _runningStateGeneration) return;
@@ -170,15 +192,19 @@ public sealed partial class AvdViewModel : ObservableObject
     [RelayCommand]
     private void Launch(Avd? avd)
     {
-        if (avd is null) return;
-        _emu.Launch(avd.Name);
+        if (avd is not null) Start(avd.Name, new EmulatorService.LaunchOptions());
+    }
+
+    private void Start(string avdName, EmulatorService.LaunchOptions options)
+    {
+        try { _emu.Launch(avdName, options); }
+        catch (Exception ex) { _log.Error($"'{avdName}' didn't start: {ex.Message}"); }
     }
 
     [RelayCommand]
     private void LaunchCold(Avd? avd)
     {
-        if (avd is null) return;
-        _emu.Launch(avd.Name, coldBoot: true);
+        if (avd is not null) Start(avd.Name, new EmulatorService.LaunchOptions(ColdBoot: true));
     }
 
     [RelayCommand]
@@ -187,18 +213,15 @@ public sealed partial class AvdViewModel : ObservableObject
         if (avd is null) return;
         var opt = Views.LaunchOptionsDialog.Show(null, avd.Name);
         if (opt is null) return;
-        _emu.Launch(avd.Name, opt);
+        Start(avd.Name, opt);
     }
 
     [RelayCommand]
     private async Task DuplicateAsync(Avd? avd)
     {
         if (IsBusy || avd is null) return;
-        if (avd.IsRunning)
-        {
-            _log.Warning("Stop the emulator before duplicating its AVD (open files cannot be copied).");
-            return;
-        }
+        using var hold = await _use.HoldAsync(avd.Name, _lifetime.Stopping);
+        if (hold is null) return;
         var existing = new HashSet<string>(Avds.Select(a => a.Name), StringComparer.OrdinalIgnoreCase);
         var newName = Views.PromptDialog.Show(
             owner: null,
@@ -218,6 +241,8 @@ public sealed partial class AvdViewModel : ObservableObject
             });
         if (newName is null) return;
         newName = newName.Trim();
+        // Another program may have started it while the question was open.
+        if (await _use.IsInUseAsync(avd.Name, _lifetime.Stopping)) return;
         IsBusy = true;
         try
         {
@@ -232,6 +257,8 @@ public sealed partial class AvdViewModel : ObservableObject
     private async Task DeleteAsync(Avd? avd)
     {
         if (IsBusy || avd is null) return;
+        using var hold = await _use.HoldAsync(avd.Name, _lifetime.Stopping);
+        if (hold is null) return;
         // Build the confirmation detail with folder + best-effort size of the .avd dir.
         var folder = _avds.FolderFor(avd.Name);
         var size = "";
@@ -261,6 +288,8 @@ public sealed partial class AvdViewModel : ObservableObject
             detail: detail,
             confirmButtonText: "Delete AVD");
         if (!ok) { _log.Info("Delete cancelled."); return; }
+        // Another program may have started it while the question was open.
+        if (await _use.IsInUseAsync(avd.Name, _lifetime.Stopping)) return;
 
         IsBusy = true;
         try
@@ -270,18 +299,30 @@ public sealed partial class AvdViewModel : ObservableObject
             else _log.Error("Delete failed: " + r.Combined.Trim());
             await RefreshAsync();
         }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.Error("Delete failed: " + ex.Message); }
         finally { IsBusy = false; }
     }
 
-    [RelayCommand]
+    // One emulator can take a while to save its state, so another can be stopped meanwhile.
+    [RelayCommand(AllowConcurrentExecutions = true)]
     private async Task StopAsync(Avd? avd)
     {
-        if (avd?.RunningSerial is null) { _log.Warning("That AVD is not currently running."); return; }
-        var serial = avd.RunningSerial;
-        _log.Info($"Stopping emulator {serial} (AVD '{avd.Name}')…");
-        var r = await _adb.EmuKillAsync(serial);
-        if (r.Success) _log.Success($"Stopped {serial}.");
-        else _log.Warning("Stop returned non-zero: " + r.Combined.Trim());
+        if (avd is not { IsRunning: true }) { _log.Warning("That AVD is not currently running."); return; }
+        _log.Info($"Stopping '{avd.Name}'…");
+        try
+        {
+            if (_emu.IsStarted(avd.Name))
+            {
+                await _emu.StopAsync(avd.Name, () => _adb.ShutDownAvdAsync(avd.Name), StopLimit);
+                _log.Success($"Stopped '{avd.Name}'.");
+            }
+            else if (avd.RunningSerial is { } serial)
+            {
+                if (await _adb.ShutDownEmulatorAsync(serial)) _log.Success($"Asked '{avd.Name}' ({serial}) to shut down.");
+                else _log.Warning($"'{avd.Name}' ({serial}) didn't take the request to shut down.");
+            }
+        }
+        catch (Exception ex) { _log.Error($"Stopping '{avd.Name}' failed: {ex.Message}"); }
         await RefreshRunningStateAsync();
     }
 
@@ -307,11 +348,8 @@ public sealed partial class AvdViewModel : ObservableObject
     private async Task RenameAsync(Avd? avd)
     {
         if (IsBusy || avd is null) return;
-        if (avd.IsRunning)
-        {
-            _log.Warning("Stop the emulator before renaming its AVD.");
-            return;
-        }
+        using var hold = await _use.HoldAsync(avd.Name, _lifetime.Stopping);
+        if (hold is null) return;
         var existing = new HashSet<string>(Avds.Select(a => a.Name), StringComparer.OrdinalIgnoreCase);
         var newName = Views.PromptDialog.Show(
             owner: null,
@@ -331,6 +369,8 @@ public sealed partial class AvdViewModel : ObservableObject
             });
         if (newName is null) return;
         newName = newName.Trim();
+        // Another program may have started it while the question was open.
+        if (await _use.IsInUseAsync(avd.Name, _lifetime.Stopping)) return;
         IsBusy = true;
         try
         {
@@ -339,6 +379,7 @@ public sealed partial class AvdViewModel : ObservableObject
             else _log.Error("avdmanager move: " + r.Combined.Trim());
             await RefreshAsync();
         }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.Error("Rename failed: " + ex.Message); }
         finally { IsBusy = false; }
     }
 

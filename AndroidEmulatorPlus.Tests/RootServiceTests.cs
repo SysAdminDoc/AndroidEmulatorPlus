@@ -645,6 +645,10 @@ public sealed class RootServiceTests : IDisposable
             } + "\n", ""));
         }
 
+        // The emulator's console says nothing here. The real one would be asked otherwise.
+        public override Task<ProcessResult> EmuAsync(string serial, IReadOnlyList<string> command, CancellationToken ct = default)
+            => Task.FromResult(new ProcessResult(1, "", "no console"));
+
         public override Task<ProcessResult> RootShellAsync(string serial, string command, CancellationToken ct = default)
         {
             Asked.Enqueue(serial);

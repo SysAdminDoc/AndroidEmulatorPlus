@@ -335,37 +335,80 @@ public class AdbService
         }
         finally
         {
-            try { await ShellAsync(serial, $"rm -f {ShellQuote(remote)}", ct); } catch { }
+            // Not the caller's token: this also cleans up after a cancel.
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            try { await ShellAsync(serial, $"rm -f {ShellQuote(remote)}", limit.Token); } catch { }
         }
         return System.IO.File.Exists(destPath);
     }
 
-    /// <summary>Best-effort lookup of the AVD name for a running emulator serial.</summary>
+    /// <summary>Sends a command to an emulator's console. That works while adb still lists the emulator as offline.</summary>
+    public virtual Task<ProcessResult> EmuAsync(string serial, IReadOnlyList<string> command, CancellationToken ct = default)
+        => ProcessRunner.RunAsync(_sdk.AdbRequired, ["-s", serial, "emu", .. command], extraEnv: NoPathConv, ct: ct);
+
+    /// <summary>The name of the AVD an emulator runs, or null when neither Android nor the emulator's console says.</summary>
     public async Task<string?> AvdNameForSerialAsync(string serial, CancellationToken ct = default)
     {
         // The property name varies slightly across emulator versions; try both.
         foreach (var prop in new[] { "ro.kernel.qemu.avd_name", "ro.boot.qemu.avd_name" })
         {
-            // An emulator that hangs while it shuts down still takes the call and never answers.
+            var name = await AskAsync(async limit => (await ShellAsync(serial, $"getprop {prop}", limit)).StdOut.Trim());
+            if (!string.IsNullOrEmpty(name)) return name;
+        }
+        // The console prints the name, then OK. It answers before Android does.
+        return !serial.StartsWith("emulator-") ? null : await AskAsync(async limit =>
+        {
+            var lines = (await EmuAsync(serial, ["avd", "name"], limit)).StdOut
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            return lines is [var name, "OK"] ? name : null;
+        });
+
+        // An emulator that hangs while it shuts down still takes the call and never answers.
+        async Task<string?> AskAsync(Func<CancellationToken, Task<string?>> question)
+        {
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
             limit.CancelAfter(TimeSpan.FromSeconds(10));
-            try
-            {
-                var r = await ShellAsync(serial, $"getprop {prop}", limit.Token);
-                var v = r.StdOut.Trim();
-                if (!string.IsNullOrEmpty(v)) return v;
-            }
-            catch when (!ct.IsCancellationRequested) { }
+            try { return await question(limit.Token); }
+            catch when (!ct.IsCancellationRequested) { return null; }
         }
-        return null;
     }
 
-    /// <summary>The online emulator that runs this AVD, or null.</summary>
-    public async Task<Device?> EmulatorForAvdAsync(string avdName, CancellationToken ct = default)
+    /// <summary>The emulator that runs this AVD, or null. One that's still offline only counts with <paramref name="anyState"/>.</summary>
+    public async Task<Device?> EmulatorForAvdAsync(string avdName, CancellationToken ct = default, bool anyState = false)
     {
-        foreach (var emulator in (await ListDevicesAsync(ct)).Where(static d => d.IsEmulator && d.IsOnline))
-            if (string.Equals(await AvdNameForSerialAsync(emulator.Serial, ct), avdName, StringComparison.OrdinalIgnoreCase))
-                return emulator;
-        return null;
+        var emulators = (await ListDevicesAsync(ct)).Where(d => d.IsEmulator && (anyState || d.IsOnline));
+        // All of them are asked at once, so one that hangs doesn't use up the time the others have.
+        using var asking = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var answers = emulators.Select(async d => (Emulator: d, Name: await AvdNameForSerialAsync(d.Serial, asking.Token))).ToList();
+        try
+        {
+            await foreach (var answer in Task.WhenEach(answers))
+                if (await answer is var (emulator, name) && string.Equals(name, avdName, StringComparison.OrdinalIgnoreCase))
+                    return emulator;
+            return null;
+        }
+        finally { asking.Cancel(); }
+    }
+
+    /// <summary>Asks the emulator that runs this AVD to shut down. False when adb doesn't list one or it wasn't told.</summary>
+    public async Task<bool> ShutDownAvdAsync(string avdName)
+    {
+        using var find = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        return await EmulatorForAvdAsync(avdName, find.Token, anyState: true) is { } device && await ShutDownEmulatorAsync(device.Serial);
+    }
+
+    /// <summary>Asks an emulator to shut down. False when it wasn't told.</summary>
+    public async Task<bool> ShutDownEmulatorAsync(string serial)
+    {
+        // Without a snapshot to save, the emulator drops what Android hasn't written to its disk yet.
+        using (var sync = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+        {
+            try { await ShellAsync(serial, "sync", sync.Token); }
+            catch (OperationCanceledException) { }
+        }
+        // adb may hold on until the emulator has saved its state and is gone. By then it has been told.
+        using var told = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try { return (await EmuKillAsync(serial, told.Token)).Success; }
+        catch (OperationCanceledException) { return true; }
     }
 }

@@ -44,7 +44,7 @@
                                         </Border>
                                         <Border Style="{StaticResource StatusPill}" Margin="6,2,0,0" Background="{DynamicResource GreenBrush}"
                                                 Visibility="{Binding IsRunning, Converter={x:Static views:BoolToVisibilityConverter.Instance}}">
-                                            <TextBlock Text="Running" FontSize="11" Foreground="{DynamicResource CrustBrush}" FontWeight="SemiBold"/>
+                                            <TextBlock Text="{Binding StateText}" FontSize="11" Foreground="{DynamicResource CrustBrush}" FontWeight="SemiBold"/>
                                         </Border>
                                     </StackPanel>
                                     <TextBlock Text="{Binding Subtitle}" Foreground="{DynamicResource SubtextBrush}" Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>

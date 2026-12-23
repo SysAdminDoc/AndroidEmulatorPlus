@@ -15,6 +15,8 @@ public sealed partial class ConfigViewModel : ObservableObject
     private readonly DeviceMonitor _monitor;
     private readonly ActiveDeviceContext _activeDevices;
     private readonly LogService _log;
+    private readonly AvdUseService _use;
+    private readonly AppLifetime _lifetime;
 
     public ObservableCollection<Avd> Avds { get; } = new();
     [ObservableProperty]
@@ -72,8 +74,11 @@ public sealed partial class ConfigViewModel : ObservableObject
     /// <summary>Choices for the screen preset picker (A-21).</summary>
     public IReadOnlyList<ScreenPreset> ScreenPresets { get; } = ScreenPreset.All;
 
-    public ConfigViewModel(AvdService avds, ConfigService cfg, AdbService adb, DeviceMonitor monitor, ActiveDeviceContext activeDevices, LogService log)
+    public ConfigViewModel(AvdService avds, ConfigService cfg, AdbService adb, DeviceMonitor monitor, ActiveDeviceContext activeDevices, LogService log,
+        AvdUseService use, AppLifetime lifetime)
     {
+        _use = use;
+        _lifetime = lifetime;
         _avds = avds;
         _cfg = cfg;
         _adb = adb;
@@ -252,12 +257,15 @@ public sealed partial class ConfigViewModel : ObservableObject
     [RelayCommand]
     private async Task ResizeDiskAsync(string mode)
     {
-        if (Selected is null) return;
+        if (IsBusy || Selected is not { } avd) return;
         NormalizeHardwareInputs();
+        var gb = DiskGb;
         bool wipe = mode == "wipe";
+        using var hold = await _use.HoldAsync(avd.Name, _lifetime.Stopping);
+        if (hold is null) return;
         if (wipe)
         {
-            var (snaps, files) = ConfigService.PreviewWipe(Selected);
+            var (snaps, files) = ConfigService.PreviewWipe(avd);
             var detail = new System.Text.StringBuilder();
             if (files.Count > 0)
             {
@@ -274,21 +282,22 @@ public sealed partial class ConfigViewModel : ObservableObject
 
             var ok = Views.ConfirmDialog.Show(
                 owner: null,
-                header: $"Wipe data on '{Selected.Name}'?",
-                body: $"This deletes every app, account and file on '{Selected.Name}', and its saved snapshots. " +
-                      $"It starts empty with a {DiskGb} GB disk next time. " +
+                header: $"Wipe data on '{avd.Name}'?",
+                body: $"This deletes every app, account and file on '{avd.Name}', and its saved snapshots. " +
+                      $"It starts empty with a {gb} GB disk next time. " +
                       "Type WIPE to confirm.",
                 detail: detail.ToString().TrimEnd(),
                 confirmButtonText: "Wipe data",
                 typedConfirm: "WIPE");
             if (!ok) { _log.Info("Wipe cancelled."); return; }
+            // Another program may have started it while the question was open.
+            if (await _use.IsInUseAsync(avd.Name, _lifetime.Stopping)) return;
         }
 
         IsBusy = true;
         try
         {
-            var size = $"{DiskGb}G";
-            await _cfg.ResizeDiskAsync(Selected, size, wipe, default);
+            await _cfg.ResizeDiskAsync(avd, $"{gb}G", wipe, default);
             Refresh();
         }
         finally { IsBusy = false; }

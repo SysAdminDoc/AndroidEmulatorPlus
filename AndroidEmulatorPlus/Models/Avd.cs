@@ -10,9 +10,18 @@ public sealed partial class Avd : ObservableObject
     public required string IniPath { get; init; }        // .../avd/<name>.ini
     public Dictionary<string, string> Config { get; init; } = new();
 
-    [ObservableProperty] private string? _runningSerial;
-    public bool IsRunning => RunningSerial is not null;
-    partial void OnRunningSerialChanged(string? value) => OnPropertyChanged(nameof(IsRunning));
+    /// <summary>The app launched it and that emulator hasn't exited, whether or not adb lists it yet.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsRunning))]
+    private bool _isStarted;
+
+    /// <summary>The emulator adb lists for this AVD, in any state.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsRunning), nameof(StateText))]
+    private string? _runningSerial;
+
+    public bool IsRunning => IsStarted || RunningSerial is not null;
+    public string StateText => RunningSerial is null ? "Starting" : "Running";
 
     public string? SystemImage => Config.GetValueOrDefault("image.sysdir.1");
     public bool PlayStoreEnabled => Config.GetValueOrDefault("PlayStore.enabled", "false")

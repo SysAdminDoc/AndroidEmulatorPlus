@@ -39,6 +39,7 @@ public partial class App : Application
         sc.AddSingleton<AdbService>();
         sc.AddSingleton<EmulatorService>();
         sc.AddSingleton<AvdService>();
+        sc.AddSingleton<AvdUseService>();
         sc.AddSingleton<QemuImgService>();
         sc.AddSingleton<RootService>();
         sc.AddSingleton<MigrationService>();

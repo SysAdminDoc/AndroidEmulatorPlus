@@ -128,6 +128,18 @@ All notable changes to this project will be documented here. Format follows [Kee
 - An app update is installed only after everything else has stopped.
 - Duplicating a large AVD no longer freezes the window, and closing the app stops
   the copy and removes what was copied so far.
+- An AVD that's still starting now counts as running. Its card says "Starting",
+  and it can't be deleted, renamed, duplicated or resized until its emulator is
+  gone. The same goes for an AVD that Android Studio or another program started.
+- If an emulator doesn't say which AVD it runs, those four actions are refused and
+  the log says which emulator is in the way.
+- The app won't start an AVD while it's being deleted, renamed, duplicated or
+  resized. Pressing Cold Boot on a running AVD no longer makes the app lose track
+  of it.
+- Stop also works while an AVD is starting, and Android gets to write its data to
+  the disk first.
+- When an AVD can't be started, renamed or deleted, the log says why. Some of
+  those failures opened the error window instead.
 
 ## [0.2.8] — 2026-08-11
 

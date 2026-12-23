@@ -64,15 +64,7 @@ public class ShutdownService
         await _record.StopAsync(_settings.MediaFolder, limit.Token);
     }
 
-    private Task StopEmulatorAsync(string avd) => _emulators.StopAsync(avd, async () =>
-    {
-        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        if (await _adb.EmulatorForAvdAsync(avd, limit.Token) is not { } device) return false;
-        // Without a snapshot to save, the emulator drops what Android hasn't written to its disk yet.
-        try { await _adb.ShellAsync(device.Serial, "sync", limit.Token); }
-        catch (OperationCanceledException) { }
-        return (await _adb.EmuKillAsync(device.Serial)).Success;
-    }, EmulatorLimit);
+    private Task StopEmulatorAsync(string avd) => _emulators.StopAsync(avd, () => _adb.ShutDownAvdAsync(avd), EmulatorLimit);
 
     /// <summary>Ends the tools that are still running. Tests that share the process with others leave them alone.</summary>
     protected virtual void StopProcesses() => ProcessRunner.StopAll();

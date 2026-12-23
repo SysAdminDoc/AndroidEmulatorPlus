@@ -148,6 +148,25 @@ public sealed class ShutdownTests : IDisposable
     }
 
     [Fact]
+    public async Task A_frozen_emulator_holds_up_neither_the_app_nor_the_other_emulators()
+    {
+        _emulators.Launch("Tablet");
+        _emulators.Launch("Pixel");
+        _adb.Avds["emulator-5554"] = "Tablet";
+        _adb.Avds["emulator-5556"] = "Pixel";
+        _adb.OnEmuKill = _ => _emulators.Exit("Pixel");
+        Assert.NotNull(_record.Start("emulator-5554"));
+        _adb.Frozen = "emulator-5554";
+
+        await Shutdown(workSeconds: 3).StopAsync([]).WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.Contains("emulator-5556 emu kill", _adb.Calls);
+        Assert.Empty(_emulators.RunningAvdNames);
+        Assert.DoesNotContain(_problems, p => p.Contains("Pixel"));
+        Assert.Equal("tools ended", _adb.Calls.Last());
+    }
+
+    [Fact]
     public async Task An_emulator_adb_does_not_see_yet_is_ended()
     {
         var pid = _emulators.Launch("Pixel").Id;
@@ -219,6 +238,8 @@ public sealed class ShutdownTests : IDisposable
         public TaskCompletionSource? HoldDevices { get; set; }
         public TaskCompletionSource Holding { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Action<string>? OnEmuKill { get; set; }
+        /// <summary>This one takes every call and never answers.</summary>
+        public string? Frozen { get; set; }
 
         public override async Task<List<Device>> ListDevicesAsync(CancellationToken ct = default)
         {
@@ -228,13 +249,19 @@ public sealed class ShutdownTests : IDisposable
 
         public override Task<ProcessResult> ShellAsync(string serial, string command, CancellationToken ct = default)
         {
+            if (serial == Frozen) return Hang(ct);
             if (command.StartsWith("getprop")) return Answer(0, Avds.GetValueOrDefault(serial, ""));
             Calls.Enqueue($"{serial} {command}");
             return command == "sync" || command.StartsWith("rm -f ") ? Answer(0, "") : Answer(1, $"unexpected: {command}");
         }
 
+        // The emulator's console says nothing here. The real one would be asked otherwise.
+        public override Task<ProcessResult> EmuAsync(string serial, IReadOnlyList<string> command, CancellationToken ct = default)
+            => serial == Frozen ? Hang(ct) : Task.FromResult(new ProcessResult(1, "", "no console"));
+
         public override Task<ProcessResult> EmuKillAsync(string serial, CancellationToken ct = default)
         {
+            if (serial == Frozen) return Hang(ct);
             Calls.Enqueue($"{serial} emu kill");
             OnEmuKill?.Invoke(serial);
             return Answer(0, "OK");
@@ -242,12 +269,19 @@ public sealed class ShutdownTests : IDisposable
 
         public override Task<ProcessResult> PullAsync(string serial, string remote, string local, CancellationToken ct = default)
         {
+            if (serial == Frozen) return Hang(ct);
             Calls.Enqueue($"{serial} pull {remote}");
             File.WriteAllText(local, "video");
             return Answer(0, "");
         }
 
         private static Task<ProcessResult> Answer(int exit, string text) => Task.FromResult(new ProcessResult(exit, text, ""));
+
+        private static async Task<ProcessResult> Hang(CancellationToken ct)
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            throw new InvalidOperationException("unreachable");
+        }
     }
 }
 

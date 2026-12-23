@@ -12,11 +12,14 @@ public class EmulatorService
     private readonly SdkLocator _sdk;
     private readonly LogService _log;
 
-    /// <summary>
-    /// AVD name → emulator child Process. Multiple AVDs can be running concurrently;
-    /// previous single-_current field meant a second launch orphaned the first.
-    /// </summary>
+    /// <summary>The emulators this app launched that haven't exited, by AVD name.</summary>
     private readonly ConcurrentDictionary<string, Process> _children = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The AVDs whose files are being changed. They can't start meanwhile.</summary>
+    private readonly HashSet<string> _held = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Taken to launch or hold an AVD, so only one of the two happens.</summary>
+    private readonly object _gate = new();
 
     /// <summary>The emulators the app has asked to shut down. Their exit isn't a failed launch.</summary>
     private readonly ConcurrentDictionary<Process, byte> _asked = new();
@@ -27,7 +30,36 @@ public class EmulatorService
         _log = log;
     }
 
+    /// <summary>An emulator the app launched has started or exited. Raised on any thread.</summary>
+    public event Action? Changed;
+
     public IReadOnlyCollection<string> RunningAvdNames => _children.Keys.ToArray();
+
+    /// <summary>True from the launch until that emulator exits, whether or not adb lists it.</summary>
+    public bool IsStarted(string avdName) => _children.ContainsKey(avdName);
+
+    /// <summary>
+    /// Keeps an AVD from being launched until the result is disposed. Null when the app has already started it, or
+    /// something else holds it. <see cref="AvdUseService"/> also looks for emulators the app didn't start.
+    /// </summary>
+    public IDisposable? Hold(string avdName)
+    {
+        lock (_gate) return !IsStarted(avdName) && _held.Add(avdName) ? new HeldAvd(this, avdName) : null;
+    }
+
+    private sealed class HeldAvd(EmulatorService owner, string avdName) : IDisposable
+    {
+        private bool _released;
+
+        public void Dispose()
+        {
+            lock (owner._gate)
+            {
+                if (!_released) owner._held.Remove(avdName);
+                _released = true;
+            }
+        }
+    }
 
     public sealed record LaunchOptions(
         bool ColdBoot = false,
@@ -64,10 +96,35 @@ public class EmulatorService
         return args;
     }
 
+    /// <summary>Starts an AVD. When the app has already started it, that emulator is returned and nothing new starts.</summary>
     public Process Launch(string avdName, LaunchOptions opt)
     {
         if (!AvdService.IsSafeAvdName(avdName))
             throw new InvalidOperationException("Invalid AVD name.");
+        Process proc;
+        lock (_gate)
+        {
+            if (_held.Contains(avdName))
+                throw new InvalidOperationException($"'{avdName}' can't start while its files are being changed.");
+            if (_children.TryGetValue(avdName, out var running) && IsAlive(running))
+            {
+                _log.Warning($"'{avdName}' is already starting or running.");
+                return running;
+            }
+            proc = StartTracked(avdName, opt);
+        }
+        Changed?.Invoke();
+        return proc;
+    }
+
+    private static bool IsAlive(Process process)
+    {
+        try { return !process.HasExited; }
+        catch (InvalidOperationException) { return false; } // It exited, and was disposed because of that.
+    }
+
+    private Process StartTracked(string avdName, LaunchOptions opt)
+    {
         if (!opt.WipeData && _sdk.AvdHome is { } home) KeepUsedDisk(avdName, System.IO.Path.Combine(home, avdName + ".avd"));
         if (_sdk.AvdHome is { } avds)
         {
@@ -98,6 +155,7 @@ public class EmulatorService
                 _log.Error($"Emulator '{avdName}' failed to start. It stopped after {elapsed.TotalSeconds:0.0} s with exit code {proc.ExitCode}. "
                     + $"To see its own message, run emulator.exe -avd {avdName} in a terminal.");
             try { proc.Dispose(); } catch { }
+            Changed?.Invoke();
         }
         proc.Exited += (_, _) => OnExit();
         // It may have stopped before the line above ran. Then nobody raises the event.
@@ -132,12 +190,15 @@ public class EmulatorService
     public async Task StopAsync(string avdName, Func<Task<bool>> ask, TimeSpan limit)
     {
         if (!_children.TryGetValue(avdName, out var proc)) return;
-        _asked.TryAdd(proc, 0);
-        var asked = false;
-        try { asked = await ask(); }
-        catch (Exception ex) { _log.Detail($"Asking '{avdName}' to shut down failed: {ex.Message}"); }
-
         var deadline = DateTime.UtcNow + limit;
+        // Someone else may have asked already. Then this only waits, because asking again could cut the save short.
+        var asked = !_asked.TryAdd(proc, 0);
+        if (!asked)
+        {
+            try { asked = await ask(); }
+            catch (Exception ex) { _log.Detail($"Asking '{avdName}' to shut down failed: {ex.Message}"); }
+        }
+
         while (_children.TryGetValue(avdName, out var now) && ReferenceEquals(now, proc))
         {
             if (!asked || DateTime.UtcNow > deadline)
@@ -157,6 +218,7 @@ public class EmulatorService
             _asked.TryRemove(p, out _);
             try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
             try { p.Dispose(); } catch { }
+            Changed?.Invoke();
         }
     }
 

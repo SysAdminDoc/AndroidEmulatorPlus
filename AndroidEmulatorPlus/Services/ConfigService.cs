@@ -256,9 +256,10 @@ public class ConfigService
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
     }
 
-    private static bool IsInUse(string file)
+    /// <summary>True while another program, such as an emulator, has the file open.</summary>
+    public static bool IsInUse(string file)
     {
-        try { using var _ = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None); return false; }
+        try { using var _ = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None); return false; }
         catch (IOException) { return true; }
     }
 

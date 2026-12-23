@@ -182,7 +182,7 @@ public class ConfigViewModelTests
         {
             var log = new LogService();
             var sdk = new SdkLocator(_root, _root);
-            var vm = new ConfigViewModel(new AvdService(sdk, log), new ConfigService(log, new QemuImgService(sdk, log)), null!, null!, null!, log);
+            var vm = new ConfigViewModel(new AvdService(sdk, log), new ConfigService(log, new QemuImgService(sdk, log)), null!, null!, null!, log, null!, null!);
             vm.RefreshCommand.Execute(null);
             return vm;
         }
