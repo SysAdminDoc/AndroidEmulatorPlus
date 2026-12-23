@@ -14,6 +14,8 @@
                     <TextBlock Style="{StaticResource SectionHeader}" Text="Target AVD"/>
                     <ComboBox ItemsSource="{Binding Avds}" SelectedItem="{Binding Selected}" DisplayMemberPath="Name"
                               AutomationProperties.Name="Target AVD"/>
+                    <TextBlock Text="{Binding UnreadNote}" Foreground="{DynamicResource YellowBrush}" Margin="0,8,0,0" TextWrapping="Wrap" FontSize="12"
+                               Visibility="{Binding HasUnreadNote, Converter={x:Static views:BoolToVisibilityConverter.Instance}}"/>
                 </StackPanel>
             </Border>
 
@@ -60,6 +62,9 @@
                         <TextBox  Grid.Row="5" Grid.Column="1" Text="{Binding Dpi}" Margin="0,8,0,0"
                                   AutomationProperties.Name="Screen DPI"/>
                     </Grid>
+                    <TextBlock Foreground="{DynamicResource YellowBrush}" Margin="0,8,0,0" TextWrapping="Wrap" FontSize="12"
+                               Text="Android 17 (API 37) and later need at least 4096 MB of RAM. With less, this AVD may not start."
+                               Visibility="{Binding HasRamWarning, Converter={x:Static views:BoolToVisibilityConverter.Instance}}"/>
                 </StackPanel>
             </Border>
 
@@ -90,14 +95,14 @@
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
                         <TextBlock Text="hw.gpu.mode" VerticalAlignment="Center" Style="{StaticResource FieldLabel}" FontFamily="Cascadia Mono"/>
-                        <ComboBox Grid.Column="1" ItemsSource="{Binding GpuModes}" SelectedItem="{Binding GpuMode}"
+                        <ComboBox Grid.Column="1" ItemsSource="{Binding GpuModes}" SelectedValue="{Binding GpuMode}"
+                                  SelectedValuePath="Value" DisplayMemberPath="Label"
                                   AutomationProperties.Name="GPU mode"/>
                     </Grid>
                     <TextBlock Foreground="{DynamicResource OverlayBrush}" FontSize="11" Margin="0,6,0,0" TextWrapping="Wrap">
-                        <Run FontWeight="SemiBold">host</Run>: native GPU passthrough — fastest on a real desktop.
-                        <Run FontWeight="SemiBold">swiftshader_indirect</Run>: software rasterizer — use inside a VM or over RDP.
-                        <Run FontWeight="SemiBold">angle_indirect</Run>: ANGLE → DirectX — works around buggy GPU drivers.
-                        <Run FontWeight="SemiBold">guest</Run>: render inside the emulated GPU.
+                        <Run FontWeight="SemiBold">auto</Run> lets the emulator pick and is the safest choice.
+                        <Run FontWeight="SemiBold">host</Run> uses your graphics card and is the fastest on a real desktop.
+                        The other four draw on the CPU. Try <Run FontWeight="SemiBold">software</Run> inside a VM, over Remote Desktop, or when a graphics driver misbehaves.
                     </TextBlock>
                 </StackPanel>
             </Border>

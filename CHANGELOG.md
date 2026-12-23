@@ -64,6 +64,16 @@ All notable changes to this project will be documented here. Format follows [Kee
   fault and is gone, since emulators from version 36.5 on share a network anyway.
 - An emulator that quits within 10 seconds of its launch is now reported as a
   failed launch, with its exit code.
+- Saving in the Configure tab writes only the settings you changed. RAM saved as
+  `1536M` or `2G` used to be read as 2048 MB and written back that way, and the
+  graphics mode was switched to `host`.
+- The graphics mode list matches current emulators (auto, host, software,
+  lavapipe, swiftshader, swangle). An older mode stays selected and is marked as
+  deprecated.
+- Configure warns when an AVD on API 37 or later has less than 4096 MB of RAM,
+  and says so when `config.ini` has a value it can't read.
+- Refreshing the Configure tab, or resizing a disk, no longer jumps to the first
+  AVD in the list.
 
 ## [0.2.8] — 2026-08-11
 

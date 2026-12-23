@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using CommunityToolkit.Mvvm.ComponentModel;
 
 namespace AndroidEmulatorPlus.Models;
@@ -20,10 +21,23 @@ public sealed partial class Avd : ObservableObject
     public string? ScreenW => Config.GetValueOrDefault("hw.lcd.width");
     public string? ScreenH => Config.GetValueOrDefault("hw.lcd.height");
     public string? ScreenDpi => Config.GetValueOrDefault("hw.lcd.density");
-    public string? RamMB => Config.GetValueOrDefault("hw.ramSize");
+    /// <summary>RAM in megabytes, or null when config.ini has no value the app can read.</summary>
+    public int? RamMb => ParseMegabytes(Config.GetValueOrDefault("hw.ramSize"));
+    public int? ApiLevel => Regex.Match(SystemImage ?? "", @"android-(\d{1,4})(?!\d)") is { Success: true } m
+        ? int.Parse(m.Groups[1].Value) : null;
     public string? Cores => Config.GetValueOrDefault("hw.cpu.ncore");
     public string? Disk => Config.GetValueOrDefault("disk.dataPartition.size");
     public string? DisplayName => Config.GetValueOrDefault("avd.ini.displayname");
+
+    /// <summary>Reads a config.ini memory size: a plain number of MB, or a number with a unit such as 1536M or 2G.</summary>
+    public static int? ParseMegabytes(string? value)
+    {
+        var m = Regex.Match(value ?? "", @"^\s*(\d{1,9})\s*([KMG]?)B?\s*$", RegexOptions.IgnoreCase);
+        if (!m.Success) return null;
+        var number = long.Parse(m.Groups[1].Value);
+        var mb = m.Groups[2].Value.ToUpperInvariant() switch { "G" => number * 1024, "K" => number / 1024, _ => number };
+        return mb is > 0 and <= int.MaxValue ? (int)mb : null;
+    }
 
     public string Subtitle
     {
@@ -32,7 +46,7 @@ public sealed partial class Avd : ObservableObject
             var parts = new List<string>();
             if (ScreenW is not null && ScreenH is not null) parts.Add($"{ScreenW}×{ScreenH}");
             if (ScreenDpi is not null) parts.Add($"{ScreenDpi}dpi");
-            if (RamMB is not null) parts.Add($"{RamMB} MB RAM");
+            if (RamMb is not null) parts.Add($"{RamMb} MB RAM");
             if (Disk is not null) parts.Add($"{Disk} disk");
             if (Cores is not null) parts.Add($"{Cores} cores");
             return string.Join(" · ", parts);
