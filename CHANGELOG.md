@@ -77,6 +77,24 @@ All notable changes to this project will be documented here. Format follows [Kee
 - Creating an AVD with a name that's already taken is refused. It used to erase
   the existing AVD, along with its apps and data. This covers the form, templates
   and `--create-avd`.
+- "Resize and wipe data" now really gives Android the new size, and it works on
+  AVDs that have a quick boot snapshot. It checks for a running emulator and for
+  free space first, puts everything back when a step fails, and says so when old
+  data couldn't be deleted.
+- "Resize disk file" no longer raises the size in `config.ini` on an AVD you've
+  already used. On many system images that made the emulator throw away your apps
+  and data at the next start.
+- `config.ini` is saved in one step, with the previous version kept as
+  `config.ini.bak`, so a crash can't leave it empty.
+- Duplicating an AVD checks the free space first and deletes the copy if it
+  can't be finished.
+- An older version could leave a bigger disk size in `config.ini` than the AVD
+  really has. The old size is now put back before the AVD starts, because the
+  emulator would delete your data otherwise.
+- "Resize disk file" checks the free space, and it stops when the AVD's base
+  image is missing instead of treating the AVD as empty.
+- A new disk for Android 7 or later gets at least 6 GB. The emulator makes no
+  smaller one.
 
 ## [0.2.8] — 2026-08-11
 

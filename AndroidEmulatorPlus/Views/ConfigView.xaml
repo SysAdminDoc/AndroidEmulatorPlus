@@ -6,7 +6,7 @@
         <StackPanel MaxWidth="900" HorizontalAlignment="Left">
             <TextBlock Style="{StaticResource HeaderText}" Text="Configure"/>
             <TextBlock Style="{StaticResource SubheaderText}" TextWrapping="Wrap">
-                Edit the AVD's hardware profile and disk size. Disk grow requires a wipe to expand the partition's filesystem.
+                Edit the AVD's hardware profile and disk size. A bigger disk usually means starting the AVD over.
             </TextBlock>
 
             <Border Style="{StaticResource Card}">
@@ -131,8 +131,8 @@
                                 AutomationProperties.Name="Resize disk and wipe data"/>
                     </WrapPanel>
                     <TextBlock Foreground="{DynamicResource OverlayBrush}" FontSize="12" Margin="0,8,0,0" TextWrapping="Wrap">
-                        Resize-only grows the qcow2 file but Android's ext4 won't auto-expand — apps still see the old partition size.
-                        Resize + Wipe Data deletes overlays so the partition recreates at the new size on next boot.
+                        "Resize and wipe data" gives Android the new size. It deletes every app, account and file on the AVD, and its snapshots.
+                        "Resize disk file" keeps your data. It only makes room in the file, so once an AVD has been used, Android still sees the old size.
                     </TextBlock>
                 </StackPanel>
             </Border>

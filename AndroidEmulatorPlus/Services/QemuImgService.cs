@@ -1,8 +1,10 @@
+using System.IO;
+using System.Text.Json;
 using AndroidEmulatorPlus.Helpers;
 
 namespace AndroidEmulatorPlus.Services;
 
-public sealed class QemuImgService
+public class QemuImgService
 {
     private readonly SdkLocator _sdk;
     private readonly LogService _log;
@@ -13,16 +15,27 @@ public sealed class QemuImgService
         _log = log;
     }
 
-    public Task<ProcessResult> ResizeAsync(string qcow2Path, string size, CancellationToken ct = default)
+    public virtual Task<ProcessResult> ResizeAsync(string image, string size, CancellationToken ct = default)
     {
-        if (_sdk.QemuImgExe is null) throw new InvalidOperationException("qemu-img.exe not found.");
-        _log.Info($"Resizing {System.IO.Path.GetFileName(qcow2Path)} → {size}");
-        return ProcessRunner.RunAsync(_sdk.QemuImgExe, new[] { "resize", qcow2Path, size }, ct: ct);
+        _log.Info($"Resizing {Path.GetFileName(image)} → {size}");
+        return RunAsync(new[] { "resize", image, size }, ct);
     }
 
-    public Task<ProcessResult> InfoAsync(string qcow2Path, CancellationToken ct = default)
+    /// <summary>The disk size Android would see in this image, in bytes. Null, with the reason logged, when qemu-img can't tell.</summary>
+    public virtual async Task<long?> VirtualSizeAsync(string image, CancellationToken ct = default)
     {
-        if (_sdk.QemuImgExe is null) throw new InvalidOperationException("qemu-img.exe not found.");
-        return ProcessRunner.RunAsync(_sdk.QemuImgExe, new[] { "info", qcow2Path }, ct: ct);
+        var r = await RunAsync(new[] { "info", "--output=json", image }, ct);
+        try
+        {
+            if (r.Success) return JsonDocument.Parse(r.StdOut).RootElement.GetProperty("virtual-size").GetInt64();
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException or FormatException) { }
+        _log.Error($"qemu-img couldn't read {Path.GetFileName(image)}: {r.Combined.Trim()}");
+        return null;
     }
+
+    private Task<ProcessResult> RunAsync(string[] args, CancellationToken ct)
+        => _sdk.QemuImgExe is { } exe
+            ? ProcessRunner.RunAsync(exe, args, ct: ct)
+            : Task.FromResult(new ProcessResult(-1, "", "qemu-img.exe wasn't found. Install the Android Emulator package first."));
 }

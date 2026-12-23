@@ -117,7 +117,7 @@ public class EmulatorServiceTests
         Assert.True(condition());
     }
 
-    private sealed class StandInEmulator(LogService log, params string[] cmd) : EmulatorService(new SdkLocator(), log)
+    private sealed class StandInEmulator(LogService log, params string[] cmd) : EmulatorService(new SdkLocator("", ""), log)
     {
         protected override Process Start(IReadOnlyList<string> args) => ProcessRunner.StartDetached("cmd.exe", cmd);
     }

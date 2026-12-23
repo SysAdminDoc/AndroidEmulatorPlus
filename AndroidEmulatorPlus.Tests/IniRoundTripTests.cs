@@ -42,6 +42,7 @@ keep.me=yes
         Assert.Equal("yes", dict["keep.me"]);
         Assert.Equal("added", dict["new.key"]);
         File.Delete(path);
+        File.Delete(path + ".bak");
     }
 
     [Fact]
@@ -58,6 +59,26 @@ keep.me=yes
         Assert.Single(lines, l => l.StartsWith("hw.ramSize=", System.StringComparison.OrdinalIgnoreCase));
         Assert.Equal("8192", dict["hw.ramSize"]);
         File.Delete(path);
+        File.Delete(path + ".bak");
+    }
+
+    [Fact]
+    public void WriteIni_swaps_the_file_in_whole_or_not_at_all()
+    {
+        var path = WriteTemp("hw.ramSize=2048\n");
+        var update = new Dictionary<string, string> { ["hw.ramSize"] = "4096" };
+
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            Assert.ThrowsAny<Exception>(() => AvdService.WriteIni(path, update));
+        Assert.Equal("hw.ramSize=2048\n", File.ReadAllText(path));
+        Assert.False(File.Exists(path + ".new"));
+
+        AvdService.WriteIni(path, update);
+        Assert.Equal("4096", AvdService.ParseIni(path)["hw.ramSize"]);
+        Assert.Equal("hw.ramSize=2048\n", File.ReadAllText(path + ".bak"));
+        Assert.False(File.Exists(path + ".new"));
+        File.Delete(path);
+        File.Delete(path + ".bak");
     }
 
     private static string WriteTemp(string content)

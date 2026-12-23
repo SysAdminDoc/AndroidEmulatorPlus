@@ -63,6 +63,7 @@ public class EmulatorService
     {
         if (!AvdService.IsSafeAvdName(avdName))
             throw new InvalidOperationException("Invalid AVD name.");
+        if (!opt.WipeData && _sdk.AvdHome is { } home) KeepUsedDisk(avdName, System.IO.Path.Combine(home, avdName + ".avd"));
         var args = BuildArguments(avdName, opt);
         var flagSummary = string.Join(" ", args.Skip(2));
         _log.Info($"Launching emulator '{avdName}' {flagSummary}".TrimEnd());
@@ -90,6 +91,20 @@ public class EmulatorService
         try { if (proc.HasExited) OnExit(); }
         catch (InvalidOperationException) { /* OnExit already ran and disposed it */ }
         return proc;
+    }
+
+    private void KeepUsedDisk(string avdName, string avdDir)
+    {
+        try
+        {
+            if (ConfigService.KeepUsedDisk(avdDir))
+                _log.Warning($"config.ini of '{avdName}' asked for a bigger disk than it has. The emulator would have deleted its data because of that, so the old size is back.");
+        }
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
+        {
+            throw new InvalidOperationException($"'{avdName}' wasn't started. Its config.ini asks for a bigger disk than it has, "
+                + $"which makes the emulator delete its data, and the old size couldn't be put back: {ex.Message}");
+        }
     }
 
     /// <summary>Starts emulator.exe. Tests put a stand-in here.</summary>

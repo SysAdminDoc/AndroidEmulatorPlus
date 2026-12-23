@@ -257,12 +257,12 @@ public sealed partial class ConfigViewModel : ObservableObject
         bool wipe = mode == "wipe";
         if (wipe)
         {
-            var (snaps, overlays) = ConfigService.PreviewWipe(Selected);
+            var (snaps, files) = ConfigService.PreviewWipe(Selected);
             var detail = new System.Text.StringBuilder();
-            if (overlays.Count > 0)
+            if (files.Count > 0)
             {
-                detail.AppendLine("qcow2 overlays to delete:");
-                foreach (var o in overlays) detail.AppendLine($"  • {o}");
+                detail.AppendLine("Disk images to delete:");
+                foreach (var f in files) detail.AppendLine($"  • {f}");
             }
             if (snaps.Count > 0)
             {
@@ -270,13 +270,13 @@ public sealed partial class ConfigViewModel : ObservableObject
                 detail.AppendLine($"Snapshots to destroy ({snaps.Count}):");
                 foreach (var s in snaps) detail.AppendLine($"  • {s}");
             }
-            if (detail.Length == 0) detail.AppendLine("(this AVD has never booted — nothing to wipe yet)");
+            if (detail.Length == 0) detail.AppendLine("(this AVD has never started, so there's nothing to delete yet)");
 
             var ok = Views.ConfirmDialog.Show(
                 owner: null,
                 header: $"Wipe data on '{Selected.Name}'?",
-                body: $"The qcow2 overlays for AVD '{Selected.Name}' will be deleted so the partition recreates at {DiskGb} GB on next launch. " +
-                      "Any saved snapshots inside this AVD will be permanently lost. " +
+                body: $"This deletes every app, account and file on '{Selected.Name}', and its saved snapshots. " +
+                      $"It starts empty with a {DiskGb} GB disk next time. " +
                       "Type WIPE to confirm.",
                 detail: detail.ToString().TrimEnd(),
                 confirmButtonText: "Wipe data",
@@ -288,8 +288,7 @@ public sealed partial class ConfigViewModel : ObservableObject
         try
         {
             var size = $"{DiskGb}G";
-            var ok2 = await _cfg.ResizeDiskAsync(Selected, size, wipe, default);
-            if (ok2) _log.Success(wipe ? "Disk resized + data wiped. Next launch creates fresh partition." : "Disk size flag updated.");
+            await _cfg.ResizeDiskAsync(Selected, size, wipe, default);
             Refresh();
         }
         finally { IsBusy = false; }

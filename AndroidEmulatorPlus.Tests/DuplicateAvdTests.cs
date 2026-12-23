@@ -1,110 +1,80 @@
 using System.IO;
+using AndroidEmulatorPlus.Services;
 using Xunit;
 
 namespace AndroidEmulatorPlus.Tests;
 
-/// <summary>
-/// AvdService.Duplicate is the highest-risk addition since v0.1.0 — full file-tree
-/// copy + ini rewrite. We exercise the rewrite helper indirectly by setting up a
-/// fake AVD layout under a temp dir and inspecting the result.
-///
-/// AvdService.Duplicate isn't static and needs a real SdkLocator (which probes
-/// system paths). To keep the test hermetic we test the rewrite logic by file
-/// inspection on the duplicated tree — using a custom SdkLocator stand-in via
-/// reflection would force production API changes. Instead this fixture creates a
-/// fake `.android/avd` tree under a temp dir and invokes Duplicate via reflection
-/// on a service instance whose internal `_sdk` field is swapped out.
-/// </summary>
-public class DuplicateAvdTests
+public sealed class DuplicateAvdTests : IDisposable
 {
-    private sealed class FakeSdkRoot : IDisposable
-    {
-        public string Root { get; }
-        public string AvdHome => Path.Combine(Root, "avd");
-        public FakeSdkRoot()
-        {
-            Root = Path.Combine(Path.GetTempPath(), $"aep-fakesdk-{System.Guid.NewGuid():N}");
-            Directory.CreateDirectory(AvdHome);
-        }
-        public void Dispose()
-        {
-            try { Directory.Delete(Root, true); } catch { }
-        }
-    }
+    private readonly string _root = Directory.CreateTempSubdirectory("aep-duplicate-").FullName;
+    private readonly RoomyAvds _avds;
 
-    private static void SeedAvd(string avdHome, string name)
+    public DuplicateAvdTests()
     {
-        var avdDir = Path.Combine(avdHome, name + ".avd");
-        Directory.CreateDirectory(avdDir);
-        // Top-level .ini
-        File.WriteAllLines(Path.Combine(avdHome, name + ".ini"), new[]
+        _avds = new RoomyAvds(new SdkLocator(_root, _root));
+        Directory.CreateDirectory(PathOf(@"src.avd\snapshots\default_boot"));
+        File.WriteAllLines(PathOf("src.ini"), new[]
         {
-            $"avd.ini.encoding=UTF-8",
-            $"path={avdDir}",
-            $"path.rel=avd/{name}.avd",
-            $"target=android-36",
+            "avd.ini.encoding=UTF-8",
+            $"path={PathOf("src.avd")}",
+            "path.rel=avd/src.avd",
+            "target=android-36",
         });
-        // Inner config.ini
-        File.WriteAllLines(Path.Combine(avdDir, "config.ini"), new[]
+        File.WriteAllLines(PathOf(@"src.avd\config.ini"), new[]
         {
-            $"AvdId={name}",
-            $"avd.ini.displayname={name}",
+            "AvdId=src",
+            "avd.ini.displayname=src",
             "hw.ramSize=2048",
-            "hw.cpu.ncore=4",
             "disk.dataPartition.size=8G",
         });
-        // Transient file the duplicate should drop.
-        File.WriteAllText(Path.Combine(avdDir, "hardware-qemu.ini"), "stale=yes\n");
+        File.WriteAllText(PathOf(@"src.avd\snapshots\default_boot\ram.bin"), "ram");
+        File.WriteAllText(PathOf(@"src.avd\userdata-qemu.img"), "data");
+        File.WriteAllText(PathOf(@"src.avd\hardware-qemu.ini"), "stale=yes\n");
     }
 
-    /// <summary>
-    /// Verifies the rewrite logic without instantiating AvdService — we replay the
-    /// same operations the duplicate method does so the test isn't coupled to the
-    /// SdkLocator constructor surface.
-    /// </summary>
+    public void Dispose() => Directory.Delete(_root, true);
+
     [Fact]
     public void Duplicate_writes_rewritten_ini_and_drops_transients()
     {
-        using var sdk = new FakeSdkRoot();
-        SeedAvd(sdk.AvdHome, "src");
+        _avds.Duplicate("src", "dst");
 
-        // Inline duplicate routine that mirrors AvdService.Duplicate's contract.
-        var srcDir = Path.Combine(sdk.AvdHome, "src.avd");
-        var srcIni = Path.Combine(sdk.AvdHome, "src.ini");
-        var dstDir = Path.Combine(sdk.AvdHome, "dst.avd");
-        var dstIni = Path.Combine(sdk.AvdHome, "dst.ini");
-        CopyDir(srcDir, dstDir);
-        File.WriteAllLines(dstIni, File.ReadAllLines(srcIni)
-            .Select(l => l.Replace("src.avd", "dst.avd")));
-        var cfgPath = Path.Combine(dstDir, "config.ini");
-        File.WriteAllLines(cfgPath, File.ReadAllLines(cfgPath)
-            .Select(l => l.StartsWith("AvdId=") ? "AvdId=dst"
-                       : l.StartsWith("avd.ini.displayname=") ? "avd.ini.displayname=dst"
-                       : l));
-        File.Delete(Path.Combine(dstDir, "hardware-qemu.ini"));
+        var ini = File.ReadAllLines(PathOf("dst.ini"));
+        Assert.Contains($"path={PathOf("dst.avd")}", ini);
+        Assert.Contains("path.rel=avd/dst.avd", ini);
+        Assert.DoesNotContain(ini, l => l.Contains("src.avd"));
 
-        // Now the assertions that the production AvdService.Duplicate must satisfy:
-        Assert.True(File.Exists(dstIni));
-        Assert.True(File.Exists(Path.Combine(dstDir, "config.ini")));
-        Assert.False(File.Exists(Path.Combine(dstDir, "hardware-qemu.ini")));
-
-        var iniLines = File.ReadAllLines(dstIni);
-        Assert.Contains(iniLines, l => l.StartsWith("path=") && l.Contains("dst.avd"));
-        Assert.Contains(iniLines, l => l == "path.rel=avd/dst.avd");
-        Assert.DoesNotContain(iniLines, l => l.Contains("src.avd"));
-
-        var cfgLines = File.ReadAllLines(cfgPath);
-        Assert.Contains("AvdId=dst", cfgLines);
-        Assert.Contains("avd.ini.displayname=dst", cfgLines);
-        Assert.Contains("hw.ramSize=2048", cfgLines); // unchanged content survives
+        Assert.Equal(new[] { "AvdId=dst", "avd.ini.displayname=dst", "hw.ramSize=2048", "disk.dataPartition.size=8G" },
+            File.ReadAllLines(PathOf(@"dst.avd\config.ini")));
+        Assert.Equal("data", File.ReadAllText(PathOf(@"dst.avd\userdata-qemu.img")));
+        Assert.Equal("ram", File.ReadAllText(PathOf(@"dst.avd\snapshots\default_boot\ram.bin")));
+        Assert.False(File.Exists(PathOf(@"dst.avd\hardware-qemu.ini")));
+        Assert.True(File.Exists(PathOf(@"src.avd\hardware-qemu.ini")));
     }
 
-    private static void CopyDir(string src, string dst)
+    [Fact]
+    public void Duplicate_checks_the_free_space_first()
     {
-        Directory.CreateDirectory(dst);
-        foreach (var d in Directory.EnumerateDirectories(src, "*", SearchOption.AllDirectories))
-            Directory.CreateDirectory(d.Replace(src, dst));
-        foreach (var f in Directory.EnumerateFiles(src, "*", SearchOption.AllDirectories))
-            File.Copy(f, f.Replace(src, dst), overwrite: true);
+        _avds.Free = 20;
+        Assert.Contains("free", Assert.Throws<IOException>(() => _avds.Duplicate("src", "dst")).Message);
+        Assert.False(_avds.IsNameTaken("dst"));
+    }
+
+    [Fact]
+    public void A_copy_that_stops_halfway_is_deleted()
+    {
+        // The emulator holds its disk image open while the AVD runs.
+        using (new FileStream(PathOf(@"src.avd\userdata-qemu.img"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            Assert.Throws<IOException>(() => _avds.Duplicate("src", "dst"));
+        Assert.False(_avds.IsNameTaken("dst"));
+        Assert.Equal("data", File.ReadAllText(PathOf(@"src.avd\userdata-qemu.img")));
+    }
+
+    private string PathOf(string name) => Path.Combine(_root, name);
+
+    private sealed class RoomyAvds(SdkLocator sdk) : AvdService(sdk, new LogService())
+    {
+        public long Free { get; set; } = long.MaxValue;
+        protected override long? FreeSpace(string folder) => Free;
     }
 }

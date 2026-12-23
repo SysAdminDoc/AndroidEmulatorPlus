@@ -6,7 +6,7 @@ using AndroidEmulatorPlus.Models;
 namespace AndroidEmulatorPlus.Services;
 
 /// <summary>List, parse, edit AVDs on disk; create/delete via avdmanager.</summary>
-public sealed class AvdService
+public class AvdService
 {
     private readonly SdkLocator _sdk;
     private readonly LogService _log;
@@ -86,7 +86,33 @@ public sealed class AvdService
         foreach (var kv in normalizedUpdates)
             if (!seen.Contains(kv.Key))
                 lines.Add($"{kv.Key}={kv.Value}");
-        File.WriteAllLines(path, lines);
+
+        // Written next to the file and moved over it in one step, so a crash can't leave it empty or missing.
+        var fresh = path + ".new";
+        var old = path + ".old";
+        try
+        {
+            using (var stream = new FileStream(fresh, FileMode.Create, FileAccess.Write))
+            using (var writer = new StreamWriter(stream))
+            {
+                foreach (var line in lines) writer.WriteLine(line);
+                writer.Flush();
+                stream.Flush(flushToDisk: true);
+            }
+            if (File.Exists(path)) File.WriteAllBytes(old, File.ReadAllBytes(path));
+            File.Move(fresh, path, overwrite: true);
+            // The save is done, so a backup that can't be written doesn't turn it into a failure.
+            try { if (File.Exists(old)) File.Move(old, path + ".bak", overwrite: true); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        finally
+        {
+            foreach (var left in new[] { fresh, old })
+            {
+                try { File.Delete(left); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+        }
     }
 
     public async Task<List<string>> ListSystemImagesAsync(CancellationToken ct = default)
@@ -175,7 +201,33 @@ public sealed class AvdService
         if (IsNameTaken(newName))
             throw new InvalidOperationException($"An AVD named '{newName}' already exists.");
 
+        var needed = new DirectoryInfo(srcDir).EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length);
+        if (FreeSpace(_sdk.AvdHome) is { } free && free < needed)
+            throw new IOException($"'{sourceName}' takes {Gigabytes(needed)} and only {Gigabytes(free)} is free in {_sdk.AvdHome}.");
+
         _log.Info($"Duplicating AVD '{sourceName}' → '{newName}' (this may take a few seconds for large userdata)…");
+        try { CopyAvd(sourceName, srcDir, srcIni, newName, dstDir, dstIni); }
+        catch
+        {
+            // A half-made copy would keep its name taken and its space in use.
+            try
+            {
+                File.Delete(dstIni);
+                if (Directory.Exists(dstDir)) Directory.Delete(dstDir, true);
+            }
+            catch (Exception ex) { _log.Warning($"The unfinished copy couldn't be deleted ({ex.Message}). Delete it by hand: {dstDir}"); }
+            throw;
+        }
+        _log.Success($"Duplicated → '{newName}'.");
+    }
+
+    /// <summary>Free space on the drive that holds this folder, or null when Windows can't say.</summary>
+    protected virtual long? FreeSpace(string folder) => SafeArchive.GetFreeSpace(folder);
+
+    internal static string Gigabytes(long bytes) => $"{bytes / 1024d / 1024 / 1024:0.#} GB";
+
+    private static void CopyAvd(string sourceName, string srcDir, string srcIni, string newName, string dstDir, string dstIni)
+    {
         CopyDirectory(srcDir, dstDir);
 
         // The top-level .ini lists `path=` and `path.rel=` pointing at the AVD dir.
@@ -206,7 +258,6 @@ public sealed class AvdService
         {
             try { File.Delete(Path.Combine(dstDir, transient)); } catch { }
         }
-        _log.Success($"Duplicated → '{newName}'.");
     }
 
     private static string RewriteIniPath(string line, string oldName, string newName)
