@@ -59,6 +59,11 @@ All notable changes to this project will be documented here. Format follows [Kee
   It needs `--force-no-backup` for an app that opts out of backups.
 - Files an app wrote after a copy of its shared storage was cut off are kept when
   the older files are put back.
+- The second display option works again. The app was sending the emulator a flag
+  it doesn't know, so the emulator quit at once. "Peer networking" had the same
+  fault and is gone, since emulators from version 36.5 on share a network anyway.
+- An emulator that quits within 10 seconds of its launch is now reported as a
+  failed launch, with its exit code.
 
 ## [0.2.8] — 2026-08-11
 

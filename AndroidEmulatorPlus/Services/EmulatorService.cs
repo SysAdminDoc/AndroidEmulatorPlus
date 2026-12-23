@@ -4,8 +4,11 @@ using AndroidEmulatorPlus.Helpers;
 
 namespace AndroidEmulatorPlus.Services;
 
-public sealed class EmulatorService
+public class EmulatorService
 {
+    /// <summary>An emulator that stops this soon after its launch never started.</summary>
+    public static readonly TimeSpan FailedLaunchWindow = TimeSpan.FromSeconds(10);
+
     private readonly SdkLocator _sdk;
     private readonly LogService _log;
 
@@ -29,7 +32,6 @@ public sealed class EmulatorService
         bool NoWindow = false,
         bool NoAudio = false,
         bool MultiDisplay = false,
-        bool PeerNetworking = false,
         string? HttpProxy = null,
         string? DnsServer = null,
         string? FrontCamera = null,
@@ -39,55 +41,67 @@ public sealed class EmulatorService
     public Process Launch(string avdName, bool coldBoot = false, bool wipeData = false)
         => Launch(avdName, new LaunchOptions(ColdBoot: coldBoot, WipeData: wipeData));
 
-    public Process Launch(string avdName, LaunchOptions opt)
+    /// <summary>The emulator's command line for these options.</summary>
+    public static List<string> BuildArguments(string avdName, LaunchOptions opt)
     {
-        if (!AvdService.IsSafeAvdName(avdName))
-            throw new InvalidOperationException("Invalid AVD name.");
         var args = new List<string> { "-avd", avdName };
         if (opt.ColdBoot) args.Add("-no-snapshot-load");
         if (opt.WipeData) args.Add("-wipe-data");
         if (opt.NoWindow) args.Add("-no-window");
         if (opt.NoAudio) args.Add("-no-audio");
-        if (opt.MultiDisplay) args.Add("-multi-display");
-        if (opt.PeerNetworking) { args.Add("-network-backend"); args.Add("slirp-peer"); }
+        // Display number, width, height, dpi and flag of the second screen.
+        if (opt.MultiDisplay) { args.Add("-multidisplay"); args.Add("1,1200,800,240,0"); }
         if (!string.IsNullOrWhiteSpace(opt.HttpProxy)) { args.Add("-http-proxy"); args.Add(opt.HttpProxy!); }
         if (!string.IsNullOrWhiteSpace(opt.DnsServer)) { args.Add("-dns-server"); args.Add(opt.DnsServer!); }
         if (!string.IsNullOrWhiteSpace(opt.FrontCamera)) { args.Add("-camera-front"); args.Add(opt.FrontCamera!); }
         if (!string.IsNullOrWhiteSpace(opt.BackCamera)) { args.Add("-camera-back"); args.Add(opt.BackCamera!); }
         if (!string.IsNullOrWhiteSpace(opt.GpuMode)) { args.Add("-gpu"); args.Add(opt.GpuMode!); }
+        return args;
+    }
 
+    public Process Launch(string avdName, LaunchOptions opt)
+    {
+        if (!AvdService.IsSafeAvdName(avdName))
+            throw new InvalidOperationException("Invalid AVD name.");
+        var args = BuildArguments(avdName, opt);
         var flagSummary = string.Join(" ", args.Skip(2));
         _log.Info($"Launching emulator '{avdName}' {flagSummary}".TrimEnd());
-        var proc = ProcessRunner.StartDetached(_sdk.EmulatorRequired, args,
-            workingDir: System.IO.Path.GetDirectoryName(_sdk.EmulatorRequired));
+        var proc = Start(args);
+        var sinceLaunch = Stopwatch.StartNew();
         if (_children.TryRemove(avdName, out var old))
         {
             try { old.Dispose(); } catch { }
         }
         _children[avdName] = proc;
-        proc.Exited += (_, _) =>
+        var handled = 0;
+        void OnExit()
         {
-            if (_children.TryRemove(avdName, out var exited))
-            {
-                try { exited.Dispose(); } catch { }
-            }
-        };
+            if (Interlocked.Exchange(ref handled, 1) != 0) return;
+            var elapsed = sinceLaunch.Elapsed;
+            // Not in the list means the app stopped it, or a newer launch of the same AVD took its place.
+            if (!_children.TryRemove(new KeyValuePair<string, Process>(avdName, proc))) return;
+            if (elapsed < FailedLaunchWindow)
+                _log.Error($"Emulator '{avdName}' failed to start. It stopped after {elapsed.TotalSeconds:0.0} s with exit code {proc.ExitCode}. "
+                    + $"To see its own message, run emulator.exe -avd {avdName} in a terminal.");
+            try { proc.Dispose(); } catch { }
+        }
+        proc.Exited += (_, _) => OnExit();
+        // It may have stopped before the line above ran. Then nobody raises the event.
+        try { if (proc.HasExited) OnExit(); }
+        catch (InvalidOperationException) { /* OnExit already ran and disposed it */ }
         return proc;
     }
+
+    /// <summary>Starts emulator.exe. Tests put a stand-in here.</summary>
+    protected virtual Process Start(IReadOnlyList<string> args)
+        => ProcessRunner.StartDetached(_sdk.EmulatorRequired, args,
+            workingDir: System.IO.Path.GetDirectoryName(_sdk.EmulatorRequired));
 
     /// <summary>Kills every emulator child this session launched. Called on app exit.</summary>
     public void KillAll()
     {
-        foreach (var kv in _children.ToArray())
-        {
-            try
-            {
-                if (!kv.Value.HasExited) kv.Value.Kill(entireProcessTree: true);
-            }
-            catch { }
-            try { kv.Value.Dispose(); } catch { }
-            _children.TryRemove(kv.Key, out _);
-        }
+        // TryKill takes each one off the list first, so its exit isn't reported as a failed launch.
+        foreach (var name in _children.Keys.ToArray()) TryKill(name);
     }
 
     public void TryKill(string avdName)
